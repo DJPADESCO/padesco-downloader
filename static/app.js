@@ -76,12 +76,13 @@ function chips(title, options, key) {
 
 function defaults(kind) {
     const pro = mode === "pro";
-    if (kind === "video") return { kind, quality: current.qualities[0] || null, format: pro ? "original" : "mp4" };
+    if (kind === "video") return { kind, quality: (current.qualities || [])[0] || null, format: pro ? "original" : "mp4" };
     if (kind === "audio") return { kind, format: pro ? "original" : "mp3", bitrate: pro ? "320" : "192" };
     return { kind, format: "original" };
 }
 
 function initialChoice() {
+    if (current.type === "playlist") return defaults("video");
     if (current.type === "video") {
         return defaults(current.qualities.length ? "video" : "audio");
     }
@@ -106,9 +107,9 @@ function render() {
 
     if (current.type === "playlist") {
         make(result, "p", `${current.platform} · ${current.count} éléments`, "meta");
-        const list = make(result, "ol");
-        current.entries.forEach((entry) => make(list, "li", entry || "Sans titre"));
-        make(result, "p", "Le téléchargement des playlists arrive bientôt.", "meta");
+        renderPlaylist();
+        
+        
         return;
     }
 
@@ -248,7 +249,7 @@ async function download(confirmed) {
         const response = await fetch("/download", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ ...choice, url: currentUrl, confirmed })
+            body: JSON.stringify({ ...choice, url: currentUrl, confirmed, urls: playlistUrls() })
         });
         const data = await response.json();
         setStatus("");
@@ -331,6 +332,60 @@ pasteButton.addEventListener("click", async () => {
         setStatus("Collage refusé : fais un appui long dans le champ.", true);
     }
 });
+
+function playlistUrls() {
+    if (!current || current.type !== "playlist") return null;
+    return current.entries.filter((entry, index) => current.picked.has(index)).map((entry) => entry.url);
+}
+
+function renderPlaylist() {
+    if (!current.picked) current.picked = new Set(current.entries.map((entry, index) => index));
+    chips("Type", [["video", "Vidéo"], ["audio", "Audio"]], "kind");
+    if (choice.kind === "video") {
+        chips("Qualité maximale", [[null, "Maximale"], [1080, "1080p"], [720, "720p"], [480, "480p"]], "quality");
+        chips("Format", [["original", "Original"], ["mp4", "MP4"], ["mkv", "MKV"]], "format");
+    } else {
+        chips("Format", [["original", "Original"], ["mp3", "MP3"], ["m4a", "M4A"], ["opus", "OPUS"], ["flac", "FLAC"]], "format");
+        if (choice.format === "mp3") {
+            chips("Débit", ["128", "192", "320"].map((rate) => [rate, `${rate} kbit/s`]), "bitrate");
+        }
+    }
+    const bar = make(result, "div", "", "actions");
+    make(bar, "button", "Tout sélectionner", "secondary").addEventListener("click", () => {
+        current.picked = new Set(current.entries.map((entry, index) => index));
+        render();
+    });
+    make(bar, "button", "Tout désélectionner", "secondary").addEventListener("click", () => {
+        current.picked = new Set();
+        render();
+    });
+    const count = make(result, "p", "", "meta");
+    const refresh = () => count.textContent = `${current.picked.size} sélectionné(s) sur ${current.entries.length}`;
+    refresh();
+    const items = make(result, "ol");
+    current.entries.forEach((entry, index) => {
+        const label = make(make(items, "li"), "label");
+        const box = make(label, "input");
+        box.type = "checkbox";
+        box.checked = current.picked.has(index);
+        box.addEventListener("change", () => {
+            if (box.checked) current.picked.add(index);
+            else current.picked.delete(index);
+            refresh();
+        });
+        make(label, "span", entry.title || "Sans titre");
+    });
+    const button = make(result, "button", "Télécharger la sélection", "primary");
+    button.disabled = busy;
+    button.addEventListener("click", () => {
+        if (!current.picked.size) {
+            setStatus("Sélectionne au moins un élément.", true);
+            return;
+        }
+        setStatus("");
+        download(false);
+    });
+}
 
 setMode("simple");
 

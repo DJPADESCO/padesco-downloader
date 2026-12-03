@@ -68,13 +68,13 @@ def probe_media(url):
         info = downloader.extract_info(url, download=False)
     platform = info.get("extractor_key")
     if info.get("entries") is not None:
-        entries = [entry for entry in info["entries"] if entry]
+        entries = [entry for entry in info["entries"] if entry and str(entry.get("url") or entry.get("webpage_url") or "").startswith("http")]
         return {
             "type": "playlist",
             "title": info.get("title") or "Playlist",
             "platform": platform,
             "count": len(entries),
-            "entries": [entry.get("title") or entry.get("url") for entry in entries],
+            "entries": [{"title": entry.get("title") or "Sans titre", "url": entry.get("url") or entry.get("webpage_url")} for entry in entries],
         }
     formats = info.get("formats") or [info]
     heights = {f["height"] for f in formats if f.get("height") and f.get("vcodec") != "none"}
@@ -340,6 +340,83 @@ def start_direct(data):
         if not started:
             job_lock.release()
 
+def run_playlist(urls, kind, quality, fmt, bitrate):
+    wake("termux-wake-lock")
+    finished = 0
+    try:
+        for index, url in enumerate(urls, 1):
+            prefix = f"{index}/{len(urls)}"
+            options = build_options(kind, quality, fmt, bitrate)
+
+            def on_progress(data, prefix=prefix):
+                if data["status"] != "downloading":
+                    return
+                total = data.get("total_bytes") or data.get("total_bytes_estimate")
+                job.update(status="downloading", message=f"Téléchargement {prefix}")
+                if total:
+                    job["percent"] = min(100, round(data.get("downloaded_bytes", 0) * 100 / total, 1))
+
+            def on_process(data, prefix=prefix):
+                if data["status"] == "started":
+                    job.update(status="processing", percent=100, message=f"Traitement {prefix}")
+
+            options["progress_hooks"] = [on_progress]
+            options["postprocessor_hooks"] = [on_process]
+            try:
+                with yt_dlp.YoutubeDL(options) as downloader:
+                    info = downloader.extract_info(url, download=True)
+                path = (info.get("requested_downloads") or [{}])[0].get("filepath")
+                if not path or not Path(path).is_file():
+                    raise RuntimeError("fichier final introuvable")
+                scan(path)
+                finished += 1
+            except Exception:
+                app.logger.exception("playlist")
+        if finished:
+            job.update(status="done", percent=100, message=f"{finished} sur {len(urls)} élément(s)")
+        else:
+            job.update(status="error", message="Aucun élément n'a pu être téléchargé.")
+    finally:
+        wake("termux-wake-unlock")
+        job_lock.release()
+
+def start_playlist(data):
+    urls = data.get("urls")
+    kind = data.get("kind")
+    fmt = data.get("format", "original")
+    bitrate = str(data.get("bitrate", "192"))
+    quality = data.get("quality")
+    allowed = {"video": VIDEO_FORMATS, "audio": AUDIO_FORMATS}
+    if (kind not in allowed or fmt not in allowed[kind] or bitrate not in BITRATES
+            or not (quality is None or type(quality) is int and 0 < quality <= 8640)
+            or not urls or len(urls) > 200
+            or not all(isinstance(u, str) and urlparse(u.strip()).scheme in ("http", "https") for u in urls)):
+        return jsonify(error="Demande invalide."), 400
+    urls = list(dict.fromkeys(u.strip() for u in urls))
+    if not all(is_public(u) for u in urls):
+        return jsonify(error="Ce lien n'est pas autorisé."), 400
+    folder = DOSSIER / ("Videos" if kind == "video" else "Audios")
+    folder.mkdir(parents=True, exist_ok=True)
+    if shutil.disk_usage(folder).free < 1024 ** 3:
+        return jsonify(error="Espace de stockage insuffisant."), 507
+    warnings = []
+    if len(urls) > 10:
+        warnings.append(f"{len(urls)} éléments : le téléchargement peut être long et occuper beaucoup d'espace.")
+    if kind == "video" and (quality is None or quality > 1080):
+        warnings.append("Au-dessus de 1080p, certains lecteurs peuvent avoir du mal.")
+    if warnings and data.get("confirmed") is not True:
+        return jsonify(confirm=warnings)
+    if not job_lock.acquire(blocking=False):
+        return jsonify(error="Un téléchargement est déjà en cours."), 409
+    try:
+        job.update(status="downloading", percent=0, message="Démarrage...")
+        threading.Thread(target=run_playlist, args=(urls, kind, quality, fmt, bitrate), daemon=True).start()
+    except Exception:
+        job_lock.release()
+        app.logger.exception("playlist")
+        return jsonify(error="Impossible de préparer le téléchargement."), 500
+    return jsonify(started=True), 202
+
 @app.route("/download", methods=["POST"])
 def download():
     data = request.get_json(silent=True)
@@ -347,6 +424,8 @@ def download():
         return jsonify(error="Demande invalide."), 400
     if data.get("kind") in ("image", "file"):
         return start_direct(data)
+    if isinstance(data.get("urls"), list):
+        return start_playlist(data)
     url = str(data.get("url", "")).strip()
     kind = data.get("kind")
     fmt = data.get("format", "original")

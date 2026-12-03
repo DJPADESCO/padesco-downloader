@@ -407,3 +407,22 @@ button.chip {
     color: var(--red);
     font-weight: bold;
 }
+
+#result li label {
+    display: flex;
+    gap: 10px;
+    align-items: flex-start;
+    cursor: pointer;
+}
+
+#result li input[type="checkbox"] {
+    flex-shrink: 0;
+    width: 18px;
+    height: 18px;
+    margin-top: 2px;
+    accent-color: var(--blue);
+}
+
+#result .actions {
+    margin-top: 14px;
+}
