@@ -1,0 +1,342 @@
+const analyzeButton = document.getElementById("analyze");
+const pasteButton = document.getElementById("paste");
+const urlInput = document.getElementById("url");
+const statusText = document.getElementById("status");
+const box = document.querySelector(".download-box");
+
+let mode = "simple";
+let current = null;
+let currentUrl = "";
+let choice = {};
+let busy = false;
+
+function make(parent, tag, text, className) {
+    const element = document.createElement(tag);
+    if (text) element.textContent = text;
+    if (className) element.className = className;
+    if (tag === "button") element.type = "button";
+    parent.appendChild(element);
+    return element;
+}
+
+const tabs = document.createElement("div");
+tabs.className = "tabs";
+box.prepend(tabs);
+const notice = document.createElement("p");
+notice.className = "notice";
+notice.textContent = "Espace réservé aux DJ, vidéastes et graphistes. Les fichiers en haute qualité prennent beaucoup d'espace. Si ce n'est pas ton cas, utilise le mode Simple.";
+tabs.after(notice);
+const result = document.createElement("div");
+result.id = "result";
+const panel = document.createElement("div");
+panel.id = "panel";
+statusText.after(result);
+result.after(panel);
+
+function setStatus(message, isError = false) {
+    statusText.textContent = message;
+    statusText.classList.toggle("error", isError);
+}
+
+function setBusy(value) {
+    busy = value;
+    analyzeButton.disabled = value;
+    document.querySelectorAll(".tabs button, #result button").forEach((button) => button.disabled = value);
+}
+
+function formatDuration(seconds) {
+    const total = Math.round(seconds);
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const rest = String(total % 60).padStart(2, "0");
+    return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${rest}` : `${minutes}:${rest}`;
+}
+
+function formatSize(bytes) {
+    if (!bytes) return "taille inconnue";
+    if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} Ko`;
+    return `${(bytes / 1048576).toFixed(1)} Mo`;
+}
+
+function chips(title, options, key) {
+    make(result, "h3", title);
+    const row = make(result, "div", "", "chips");
+    options.forEach(([value, label]) => {
+        const chip = make(row, "button", label, "chip");
+        chip.classList.toggle("selected", choice[key] === value);
+        chip.addEventListener("click", () => {
+            choice[key] = value;
+            if (key === "kind") choice = defaults(value);
+            panel.replaceChildren();
+            setStatus("");
+            render();
+        });
+    });
+}
+
+function defaults(kind) {
+    const pro = mode === "pro";
+    if (kind === "video") return { kind, quality: current.qualities[0] || null, format: pro ? "original" : "mp4" };
+    if (kind === "audio") return { kind, format: pro ? "original" : "mp3", bitrate: pro ? "320" : "192" };
+    return { kind, format: "original" };
+}
+
+function initialChoice() {
+    if (current.type === "video") {
+        return defaults(current.qualities.length ? "video" : "audio");
+    }
+    if (current.type === "file") {
+        return { kind: current.mime.startsWith("image/") ? "image" : "file", format: "original" };
+    }
+    return {};
+}
+
+function render() {
+    result.replaceChildren();
+    if (!current) return;
+
+    if (current.type === "video" && current.thumbnail) {
+        const image = make(result, "img");
+        image.src = current.thumbnail;
+        image.alt = "";
+        image.referrerPolicy = "no-referrer";
+    }
+
+    make(result, "h2", current.title);
+
+    if (current.type === "playlist") {
+        make(result, "p", `${current.platform} · ${current.count} éléments`, "meta");
+        const list = make(result, "ol");
+        current.entries.forEach((entry) => make(list, "li", entry || "Sans titre"));
+        make(result, "p", "Le téléchargement des playlists arrive bientôt.", "meta");
+        return;
+    }
+
+    const imageFormats = [["original", "Original"], ["jpg", "JPG"], ["png", "PNG"]];
+
+    if (current.type === "file") {
+        make(result, "p", `${current.mime} · ${formatSize(current.size)}`, "meta");
+        if (choice.kind === "image" && mode === "pro") chips("Format", imageFormats, "format");
+    } else {
+        const duration = current.duration ? ` · ${formatDuration(current.duration)}` : "";
+        make(result, "p", `${current.platform}${duration}`, "meta");
+
+        const kinds = [];
+        if (current.qualities.length) kinds.push(["video", "Vidéo"]);
+        if (current.audio.length) kinds.push(["audio", "Audio"]);
+        if (mode === "pro" && current.thumbnail) kinds.push(["image", "Image"]);
+        chips("Type", kinds, "kind");
+
+        if (choice.kind === "video") {
+            const details = current.details.video;
+            chips("Qualité", current.qualities.map((height) => [height, `${height}p`]), "quality");
+            if (mode === "pro") {
+                const row = details.find((item) => item.height === choice.quality);
+                if (row) {
+                    const parts = [
+                        row.fps && `${Math.round(row.fps)} images/s`,
+                        row.codec,
+                        row.bitrate && `${Math.round(row.bitrate)} kbit/s`,
+                        `poids estimé : ${formatSize(row.size)}`
+                    ];
+                    make(result, "p", parts.filter(Boolean).join(" · "), "meta");
+                }
+            }
+            chips("Format", [["original", "Original"], ["mp4", "MP4"], ["mkv", "MKV"], ["avi", "AVI"]], "format");
+        }
+
+        if (choice.kind === "audio") {
+            if (mode === "pro") {
+                const source = current.details.audio;
+                const parts = [source.codec, source.bitrate && `${Math.round(source.bitrate)} kbit/s`].filter(Boolean);
+                if (parts.length) make(result, "p", `Source : ${parts.join(" · ")}`, "meta");
+            }
+            const names = ["original", "mp3", "m4a", "aac", "opus", "vorbis", "flac", "wav"];
+            chips("Format", names.map((name) => [name, name === "original" ? "Original" : name === "vorbis" ? "OGG" : name.toUpperCase()]), "format");
+            if (choice.format === "mp3") {
+                chips("Débit", ["128", "192", "320"].map((rate) => [rate, `${rate} kbit/s`]), "bitrate");
+            }
+        }
+
+        if (choice.kind === "image") chips("Format", imageFormats, "format");
+
+        if (mode === "pro") {
+            make(result, "p", "On ne peut pas dépasser la qualité de la source. Convertir en WAV, FLAC ou PNG alourdit le fichier sans l'améliorer.", "meta");
+        }
+    }
+
+    const button = make(result, "button", "Télécharger", "primary");
+    button.disabled = busy;
+    button.addEventListener("click", () => download(false));
+}
+
+function setMode(value) {
+    mode = value;
+    tabs.querySelectorAll("button").forEach((button) => button.classList.toggle("selected", button.dataset.mode === value));
+    notice.hidden = value !== "pro";
+    panel.replaceChildren();
+    if (current) {
+        choice = initialChoice();
+        setStatus("");
+        render();
+    }
+}
+
+[["simple", "Simple"], ["pro", "Pro"]].forEach(([value, label]) => {
+    const button = make(tabs, "button", label);
+    button.dataset.mode = value;
+    button.addEventListener("click", () => setMode(value));
+});
+
+function showConfirm(warnings) {
+    panel.replaceChildren();
+    const card = make(panel, "div", "", "warning");
+    warnings.forEach((warning) => make(card, "p", warning));
+    const row = make(card, "div", "", "actions");
+    make(row, "button", "Annuler", "secondary").addEventListener("click", () => {
+        panel.replaceChildren();
+        setBusy(false);
+    });
+    make(row, "button", "Continuer", "primary").addEventListener("click", () => download(true));
+    card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+async function follow() {
+    panel.replaceChildren();
+    const bar = make(panel, "progress");
+    bar.max = 100;
+    const label = make(panel, "p", "", "progress-label");
+    bar.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    let failures = 0;
+
+    while (true) {
+        try {
+            const state = await (await fetch("/progress")).json();
+            failures = 0;
+            bar.value = state.percent;
+            if (state.status === "done") {
+                label.textContent = `Terminé : ${state.message}`;
+                break;
+            }
+            if (state.status === "error") {
+                label.textContent = state.message;
+                label.classList.add("error");
+                break;
+            }
+            label.textContent = `${state.message} ${state.percent} %`;
+        } catch {
+            failures += 1;
+            if (failures >= 5) {
+                label.textContent = "Connexion perdue. Vérifie que pdl est lancé.";
+                label.classList.add("error");
+                break;
+            }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+
+    setBusy(false);
+}
+
+async function download(confirmed) {
+    if (busy && !confirmed) return;
+    setBusy(true);
+    panel.replaceChildren();
+    setStatus("Préparation...");
+
+    try {
+        const response = await fetch("/download", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ...choice, url: currentUrl, confirmed })
+        });
+        const data = await response.json();
+        setStatus("");
+
+        if (data.confirm) {
+            showConfirm(data.confirm);
+        } else if (!response.ok) {
+            setStatus(data.error, true);
+            setBusy(false);
+        } else {
+            follow();
+        }
+    } catch {
+        setStatus("Serveur injoignable. Vérifie que pdl est lancé.", true);
+        setBusy(false);
+    }
+}
+
+async function analyze() {
+    if (busy) return;
+
+    const url = urlInput.value.trim();
+    current = null;
+    result.replaceChildren();
+    panel.replaceChildren();
+
+    if (!url) {
+        setStatus("Colle d'abord un lien.", true);
+        return;
+    }
+
+    try {
+        if (!["http:", "https:"].includes(new URL(url).protocol)) throw new Error();
+    } catch {
+        setStatus("Le lien n'est pas valide.", true);
+        return;
+    }
+
+    setBusy(true);
+    analyzeButton.classList.add("loading");
+    setStatus("Analyse en cours...");
+
+    try {
+        const response = await fetch("/analyze", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url })
+        });
+        const data = await response.json();
+
+        if (!response.ok) {
+            setStatus(data.error, true);
+            return;
+        }
+
+        setStatus("");
+        current = data;
+        currentUrl = url;
+        choice = initialChoice();
+    } catch {
+        setStatus("Serveur injoignable. Vérifie que pdl est lancé.", true);
+    } finally {
+        analyzeButton.classList.remove("loading");
+        setBusy(false);
+        render();
+    }
+}
+
+analyzeButton.addEventListener("click", analyze);
+
+urlInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") analyze();
+});
+
+pasteButton.addEventListener("click", async () => {
+    try {
+        urlInput.value = (await navigator.clipboard.readText()).trim();
+        setStatus("");
+    } catch {
+        setStatus("Collage refusé : fais un appui long dans le champ.", true);
+    }
+});
+
+setMode("simple");
+
+fetch("/progress").then((response) => response.json()).then((state) => {
+    if (["downloading", "processing"].includes(state.status)) {
+        setBusy(true);
+        follow();
+    }
+}).catch(() => {});

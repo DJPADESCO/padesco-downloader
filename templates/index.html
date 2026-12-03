@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="theme-color" content="#0a1330">
+    <title>PADESCO downloader</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <header class="topbar">
+        <svg class="logo" viewBox="0 0 40 40" width="44" height="44" aria-hidden="true">
+            <rect width="40" height="40" rx="11" fill="#0e1b40"/>
+            <path d="M13 29V11h7.2c3.6 0 5.8 2 5.8 5.2s-2.2 5.3-5.8 5.3H17v7.5z" fill="#ffffff"/>
+            <path d="M17 14.6v3.4h2.9c1.3 0 2-.7 2-1.7s-.7-1.7-2-1.7z" fill="#0e1b40"/>
+            <circle cx="27.5" cy="27.5" r="3.2" fill="#ffac2e"/>
+        </svg>
+        <h1>PADESCO <span>downloader</span></h1>
+        <span class="badge" title="Developer Edition">Dev</span>
+    </header>
+
+    <main>
+        <section class="hero">
+            <h2>Colle. Choisis.<br>Télécharge.</h2>
+        </section>
+
+        <section class="download-box">
+            <label for="url">Lien du contenu</label>
+            <div class="field">
+                <input id="url" type="url" placeholder="Colle ton lien ici...">
+                <button id="paste" type="button">Coller</button>
+            </div>
+            <button id="analyze" type="button">Analyser le lien</button>
+            <p id="status" role="status"></p>
+        </section>
+    </main>
+
+    <footer>
+        <div class="footer-brand">
+            <svg class="logo" viewBox="0 0 40 40" width="44" height="44" aria-hidden="true">
+            <rect width="40" height="40" rx="11" fill="#0e1b40"/>
+            <path d="M13 29V11h7.2c3.6 0 5.8 2 5.8 5.2s-2.2 5.3-5.8 5.3H17v7.5z" fill="#ffffff"/>
+            <path d="M17 14.6v3.4h2.9c1.3 0 2-.7 2-1.7s-.7-1.7-2-1.7z" fill="#0e1b40"/>
+            <circle cx="27.5" cy="27.5" r="3.2" fill="#ffac2e"/>
+        </svg>
+            <p>PADESCO <span>studio</span></p>
+        </div>
+        <p>© 2026 Padesco Digital Studio · DJ PADESCO</p>
+        <p>Tous droits réservés</p>
+    </footer>
+    <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,407 @@
+import ipaddress
+import mimetypes
+import re
+import shutil
+import socket
+import subprocess
+import threading
+from pathlib import Path
+
+from urllib.parse import unquote, urlparse
+from urllib.request import Request, urlopen
+
+import yt_dlp
+from flask import Flask, jsonify, render_template, request
+
+app = Flask(__name__)
+
+def is_public(url):
+    host = urlparse(url).hostname
+    if not host:
+        return False
+    try:
+        addresses = {item[4][0] for item in socket.getaddrinfo(host, None)}
+    except OSError:
+        return False
+    return bool(addresses) and all(ipaddress.ip_address(a.split("%")[0]).is_global for a in addresses)
+
+@app.route("/")
+def home():
+    return render_template("index.html")
+
+@app.route("/sw.js")
+def service_worker():
+    app.logger.warning("sw.js demandé, origine : %s", request.headers.get("Referer") or request.headers.get("User-Agent"))
+    return "", 204
+
+def probe_file(url):
+    try:
+        head = Request(url, method="HEAD", headers={"User-Agent": "Mozilla/5.0"})
+        with urlopen(head, timeout=15) as response:
+            headers = response.headers
+            final_url = response.geturl()
+    except Exception:
+        return None
+    if not is_public(final_url):
+        raise ValueError("adresse non publique")
+    kind = headers.get_content_type()
+    if kind == "text/html" or "mpegurl" in kind or "dash+xml" in kind:
+        return None
+    name = headers.get_filename() or unquote(urlparse(final_url).path.rsplit("/", 1)[-1])
+    size = headers.get("Content-Length")
+    return {
+        "type": "file",
+        "title": name or "fichier",
+        "mime": kind,
+        "size": int(size) if size and size.isdigit() else None,
+    }
+
+def probe_media(url):
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "extract_flat": "in_playlist",
+        "socket_timeout": 20,
+    }
+    with yt_dlp.YoutubeDL(options) as downloader:
+        info = downloader.extract_info(url, download=False)
+    platform = info.get("extractor_key")
+    if info.get("entries") is not None:
+        entries = [entry for entry in info["entries"] if entry]
+        return {
+            "type": "playlist",
+            "title": info.get("title") or "Playlist",
+            "platform": platform,
+            "count": len(entries),
+            "entries": [entry.get("title") or entry.get("url") for entry in entries],
+        }
+    formats = info.get("formats") or [info]
+    heights = {f["height"] for f in formats if f.get("height") and f.get("vcodec") != "none"}
+    sound = [f for f in formats if f.get("acodec") != "none"]
+    native = {f.get("ext") for f in sound if f.get("vcodec") == "none"}
+    audio = []
+    if sound:
+        if "m4a" in native:
+            audio.append("M4A")
+        audio.append("MP3" if "mp3" in native else "MP3 (conversion)")
+    return {
+        "type": "video",
+        "title": info.get("title") or "Sans titre",
+        "platform": platform,
+        "thumbnail": info.get("thumbnail"),
+        "duration": info.get("duration"),
+        "qualities": sorted(heights, reverse=True),
+        "details": video_details(formats, heights),
+        "audio": audio,
+    }
+
+@app.before_request
+def check_host():
+    if request.host not in ("127.0.0.1:8765", "localhost:8765"):
+        return jsonify(error="Accès refusé."), 403
+
+@app.route("/analyze", methods=["POST"])
+def analyze():
+    data = request.get_json(silent=True)
+    url = data.get("url") if isinstance(data, dict) else None
+    if not isinstance(url, str):
+        return jsonify(error="Lien manquant."), 400
+    url = url.strip()
+    parts = urlparse(url)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return jsonify(error="Le lien n'est pas valide."), 400
+    if not is_public(url):
+        return jsonify(error="Ce lien n'est pas autorisé."), 400
+    try:
+        return jsonify(probe_file(url) or probe_media(url))
+    except yt_dlp.utils.DownloadError:
+        return jsonify(error="Contenu non pris en charge ou inaccessible."), 422
+    except Exception:
+        app.logger.exception("analyze")
+        return jsonify(error="L'analyse a échoué."), 500
+
+DOSSIER = Path.home() / "storage" / "downloads" / "PADESCO Downloader"
+VIDEO_FORMATS = ("original", "mp4", "mkv", "avi")
+AUDIO_FORMATS = ("original", "mp3", "m4a", "aac", "opus", "vorbis", "flac", "wav")
+BITRATES = ("128", "192", "320")
+job = {"status": "idle", "percent": 0, "message": ""}
+job_lock = threading.Lock()
+
+def build_options(kind, quality, fmt, bitrate):
+    folder = DOSSIER / ("Videos" if kind == "video" else "Audios")
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "noplaylist": True,
+        "windowsfilenames": True,
+        "socket_timeout": 20,
+        "paths": {"home": str(folder)},
+        "postprocessors": [],
+    }
+    if kind == "video":
+        limit = f"[height<={quality}]" if quality else ""
+        options["format"] = f"bv*{limit}+ba/b{limit}"
+        options["outtmpl"] = "%(title).80B [%(id)s] %(height)sp.%(ext)s"
+        if fmt == "mp4":
+            options["format_sort"] = ["res", "vcodec:h264", "acodec:m4a"]
+        if fmt in ("mp4", "mkv"):
+            options["merge_output_format"] = fmt
+            options["postprocessors"].append({"key": "FFmpegVideoRemuxer", "preferedformat": fmt})
+        if fmt == "avi":
+            options["postprocessors"].append({"key": "FFmpegVideoConvertor", "preferedformat": "avi"})
+    else:
+        preferred = {"m4a": "bestaudio[ext=m4a]/", "opus": "bestaudio[acodec=opus]/"}.get(fmt, "")
+        options["format"] = preferred + "bestaudio/best"
+        suffix = f" {bitrate}k" if fmt == "mp3" else ""
+        options["outtmpl"] = "%(title).80B [%(id)s]" + suffix + ".%(ext)s"
+        if fmt != "original":
+            extract = {"key": "FFmpegExtractAudio", "preferredcodec": fmt}
+            if fmt == "mp3":
+                extract["preferredquality"] = bitrate
+            options["postprocessors"].append(extract)
+    options["postprocessors"].append({"key": "FFmpegMetadata"})
+    return options
+
+def run_download(url, options):
+    def on_progress(data):
+        if data["status"] != "downloading":
+            return
+        total = data.get("total_bytes") or data.get("total_bytes_estimate")
+        part = "audio" if data.get("info_dict", {}).get("vcodec") == "none" else "vidéo"
+        job.update(status="downloading", message=f"Téléchargement {part}")
+        if total:
+            job["percent"] = min(100, round(data.get("downloaded_bytes", 0) * 100 / total, 1))
+
+    def on_process(data):
+        if data["status"] == "started":
+            job.update(status="processing", percent=100, message="Traitement du fichier...")
+
+    options["progress_hooks"] = [on_progress]
+    options["postprocessor_hooks"] = [on_process]
+    try:
+        subprocess.run(["termux-wake-lock"], check=False, timeout=5)
+    except Exception:
+        app.logger.warning("termux-wake-lock indisponible")
+    try:
+        with yt_dlp.YoutubeDL(options) as downloader:
+            info = downloader.extract_info(url, download=True)
+        done = info.get("requested_downloads") or [{}]
+        path = done[0].get("filepath")
+        if not path or not Path(path).is_file():
+            raise RuntimeError("fichier final introuvable")
+        scan(path)
+        job.update(status="done", percent=100, message=str(Path(path).relative_to(DOSSIER.parent)))
+    except Exception:
+        app.logger.exception("download")
+        job.update(status="error", message="Le téléchargement a échoué. Détails dans Termux.")
+    finally:
+        try:
+            subprocess.run(["termux-wake-unlock"], check=False, timeout=5)
+        except Exception:
+            app.logger.warning("termux-wake-unlock indisponible")
+        job_lock.release()
+
+def scan(path):
+    try:
+        subprocess.run(
+            ["am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", Path(path).resolve().as_uri()],
+            check=False, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        app.logger.warning("scan média indisponible")
+
+def wake(command):
+    try:
+        subprocess.run([command], check=False, timeout=5)
+    except Exception:
+        app.logger.warning("%s indisponible", command)
+
+def video_details(formats, heights):
+    sound = [f for f in formats if f.get("vcodec") == "none" and f.get("acodec") != "none"]
+    audio = max(sound, key=lambda f: f.get("abr") or 0, default={})
+    audio_size = audio.get("filesize") or audio.get("filesize_approx") or 0
+    rows = []
+    for height in sorted(heights, reverse=True):
+        matches = [f for f in formats if f.get("height") == height and f.get("vcodec") != "none"]
+        best = max(matches, key=lambda f: (f.get("fps") or 0, f.get("tbr") or 0))
+        size = best.get("filesize") or best.get("filesize_approx")
+        if size and best.get("acodec") == "none":
+            size += audio_size
+        rows.append({
+            "height": height,
+            "fps": best.get("fps"),
+            "codec": (best.get("vcodec") or "").split(".")[0] or None,
+            "bitrate": best.get("tbr"),
+            "size": size,
+        })
+    return {"video": rows, "audio": {"codec": audio.get("acodec"), "bitrate": audio.get("abr")}}
+
+def run_direct(source, folder, stem, extension, fmt):
+    final_extension = extension if fmt == "original" else "." + fmt
+    final = folder / (stem + final_extension)
+    part = folder / (stem + extension + ".part")
+    converted = folder / (stem + ".tmp" + final_extension)
+    wake("termux-wake-lock")
+    try:
+        if final.exists():
+            job.update(status="done", percent=100, message=f"Déjà présent : {final.relative_to(DOSSIER.parent)}")
+            return
+        offset = part.stat().st_size if part.exists() else 0
+        headers = {"User-Agent": "Mozilla/5.0"}
+        if offset:
+            headers["Range"] = f"bytes={offset}-"
+        query = Request(source, headers=headers)
+        with urlopen(query, timeout=30) as response:
+            resumed = offset > 0 and response.status == 206
+            if not resumed:
+                offset = 0
+            total = int(response.headers.get("Content-Length") or 0)
+            total = total + offset if total else 0
+            received = offset
+            with open(part, "ab" if resumed else "wb") as output:
+                while chunk := response.read(262144):
+                    output.write(chunk)
+                    received += len(chunk)
+                    job.update(status="downloading", message="Téléchargement")
+                    if total:
+                        job["percent"] = min(100, round(received * 100 / total, 1))
+        if total and received < total:
+            raise RuntimeError("téléchargement incomplet")
+        same = final_extension == extension or {final_extension, extension} == {".jpg", ".jpeg"}
+        if same:
+            part.replace(final)
+        else:
+            job.update(status="processing", percent=100, message="Conversion de l'image...")
+            quality = ["-q:v", "2"] if fmt == "jpg" else []
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(part), "-frames:v", "1", *quality, str(converted)], check=True, timeout=600)
+            converted.replace(final)
+            part.unlink(missing_ok=True)
+        scan(final)
+        job.update(status="done", percent=100, message=str(final.relative_to(DOSSIER.parent)))
+    except Exception as error:
+        app.logger.exception("direct")
+        if getattr(error, "code", None) == 416:
+            part.unlink(missing_ok=True)
+        job.update(status="error", message="Le téléchargement a échoué. Relance pour reprendre.")
+    finally:
+        converted.unlink(missing_ok=True)
+        wake("termux-wake-unlock")
+        job_lock.release()
+
+def start_direct(data):
+    url = str(data.get("url", "")).strip()
+    kind = data.get("kind")
+    fmt = data.get("format", "original")
+    allowed = ("original", "jpg", "png") if kind == "image" else ("original",)
+    if urlparse(url).scheme not in ("http", "https") or fmt not in allowed or not is_public(url):
+        return jsonify(error="Demande invalide."), 400
+    if not job_lock.acquire(blocking=False):
+        return jsonify(error="Un téléchargement est déjà en cours."), 409
+    started = False
+    try:
+        found = probe_file(url)
+        if kind == "image" and not (found and found["mime"].startswith("image/")):
+            if found:
+                return jsonify(error="Ce lien n'est pas une image."), 400
+            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True, "extract_flat": "in_playlist"}) as downloader:
+                info = downloader.extract_info(url, download=False)
+            source = info.get("thumbnail")
+            found = probe_file(source) if source else None
+            if not found:
+                return jsonify(error="Aucune image disponible pour ce lien."), 422
+            name = f"{(info.get('title') or 'image')[:60]} [{info.get('id')}]"
+            extension = mimetypes.guess_extension(found["mime"]) or ".jpg"
+        elif found:
+            source = url
+            name = Path(found["title"]).stem
+            extension = Path(found["title"]).suffix.lower() or mimetypes.guess_extension(found["mime"]) or ".bin"
+        else:
+            return jsonify(error="Ce lien n'est pas un fichier direct."), 400
+        stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .")
+        stem = stem.encode()[:150].decode(errors="ignore") or "fichier"
+        extension = re.sub(r"[^.a-z0-9]", "", extension)[:10] or ".bin"
+        folder = DOSSIER / ("Images" if kind == "image" else "Documents")
+        folder.mkdir(parents=True, exist_ok=True)
+        size = found["size"] or 0
+        if size * 2.2 > shutil.disk_usage(folder).free:
+            return jsonify(error="Espace de stockage insuffisant."), 507
+        if size > 500 * 1024 * 1024 and data.get("confirmed") is not True:
+            return jsonify(confirm=[f"Fichier volumineux : environ {round(size / 1048576)} Mo."])
+        job.update(status="downloading", percent=0, message="Démarrage...")
+        threading.Thread(target=run_direct, args=(source, folder, stem, extension, fmt), daemon=True).start()
+        started = True
+        return jsonify(started=True), 202
+    except Exception:
+        app.logger.exception("direct")
+        return jsonify(error="Impossible de préparer le téléchargement."), 500
+    finally:
+        if not started:
+            job_lock.release()
+
+@app.route("/download", methods=["POST"])
+def download():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error="Demande invalide."), 400
+    if data.get("kind") in ("image", "file"):
+        return start_direct(data)
+    url = str(data.get("url", "")).strip()
+    kind = data.get("kind")
+    fmt = data.get("format", "original")
+    bitrate = str(data.get("bitrate", "192"))
+    quality = data.get("quality")
+    allowed = {"video": VIDEO_FORMATS, "audio": AUDIO_FORMATS}
+    if (urlparse(url).scheme not in ("http", "https") or not is_public(url) or kind not in ("video", "audio")
+            or fmt not in allowed[kind] or bitrate not in BITRATES
+            or not (quality is None or type(quality) is int and 0 < quality <= 8640)):
+        return jsonify(error="Demande invalide."), 400
+    if not job_lock.acquire(blocking=False):
+        return jsonify(error="Un téléchargement est déjà en cours."), 409
+    started = False
+    try:
+        options = build_options(kind, quality, fmt, bitrate)
+        Path(options["paths"]["home"]).mkdir(parents=True, exist_ok=True)
+        with yt_dlp.YoutubeDL(options) as downloader:
+            info = downloader.extract_info(url, download=False)
+        if info.get("entries") is not None:
+            return jsonify(error="Les playlists ne sont pas encore prises en charge."), 400
+        parts = info.get("requested_formats") or [info]
+        size = sum(p.get("filesize") or p.get("filesize_approx") or 0 for p in parts)
+        if fmt in ("wav", "flac"):
+            size = max(size, int((info.get("duration") or 0) * 192000))
+        if size * 2.2 > shutil.disk_usage(DOSSIER).free:
+            return jsonify(error="Espace de stockage insuffisant."), 507
+        warnings = []
+        if size > 500 * 1024 * 1024:
+            warnings.append(f"Fichier volumineux : environ {round(size / 1048576)} Mo.")
+        if kind == "video" and max((p.get("height") or 0 for p in parts), default=0) > 1080:
+            warnings.append("Au-dessus de 1080p, certains lecteurs peuvent avoir du mal.")
+        if fmt == "avi":
+            warnings.append("La conversion en AVI peut être longue et réduire la qualité.")
+        if warnings and data.get("confirmed") is not True:
+            return jsonify(confirm=warnings)
+        job.update(status="downloading", percent=0, message="Démarrage...")
+        threading.Thread(target=run_download, args=(url, options), daemon=True).start()
+        started = True
+        return jsonify(started=True), 202
+    except Exception:
+        app.logger.exception("download")
+        return jsonify(error="Impossible de préparer le téléchargement."), 500
+    finally:
+        if not started:
+            job_lock.release()
+
+@app.route("/progress")
+def progress():
+    return jsonify(job)
+
+def open_browser():
+    subprocess.run(["termux-open-url", "http://127.0.0.1:8765"], check=False)
+
+if __name__ == "__main__":
+    timer = threading.Timer(5, open_browser)
+    timer.daemon = True
+    timer.start()
+    app.run(host="127.0.0.1", port=8765, debug=False)
