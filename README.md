@@ -19,3 +19,5 @@ Android demande l'accès au stockage : accepte.
     python -m pip install -U yt-dlp
 
 Licence MIT.
+
+Guide complet pas à pas : [GUIDE.md](GUIDE.md)
