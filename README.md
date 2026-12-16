@@ -2,25 +2,31 @@
 
 Téléchargeur multiplateforme (Android/Termux et Windows) : vidéo, audio, images et fichiers.
 
-## Installation sur Windows
+## Mise à jour rapide sur Windows (sans rien supprimer)
 
-Prérequis : Python 3.10+ installé avec l'option **Add python.exe to PATH** (et idéalement **FFmpeg** pour les conversions).
+Ouvre **PowerShell** et colle cette commande unique :
 
-Ouvre PowerShell ou l'Invite de commandes dans le dossier du projet, puis lance :
+```powershell
+if (Test-Path "$HOME\padesco-downloader") { cd "$HOME\padesco-downloader" } elseif (Test-Path "$HOME\Downloads\padesco-downloader") { cd "$HOME\Downloads\padesco-downloader" }; git pull origin feature/windows-support; .\pdl.bat
+```
 
-    git clone https://github.com/DJPADESCO/padesco-downloader.git
-    cd padesco-downloader
-    install.bat
+## Installation sur Windows (première fois)
 
-L'installateur crée un environnement virtuel local (`.venv`) sans modifier le Python global du système.
+Ouvre **PowerShell** et colle cette commande :
 
-Lancement :
+```powershell
+git clone -b feature/windows-support https://github.com/DJPADESCO/padesco-downloader.git; cd padesco-downloader; .\install.bat
+```
 
-    pdl.bat
+L'installateur vérifie et installe automatiquement **Python 3** et **FFmpeg** (via `winget`) s'ils manquent, crée un environnement virtuel local (`.venv`) sans modifier le Python global, et crée la commande **`pdl`**.
 
-(Alternative PowerShell : `powershell -ExecutionPolicy Bypass -File install.ps1`)
+Une fois terminé, ouvre un nouveau terminal et tape simplement de n'importe où :
 
-Les fichiers sont enregistrés par défaut dans `Téléchargements\PADESCO Downloader`.
+    pdl
+
+*(Tu peux aussi double-cliquer sur `pdl.bat` pour lancer, ou sur `maj.bat` pour mettre à jour.)*
+
+Les fichiers sont enregistrés par défaut dans `Téléchargements\PADESCO Downloader` (ou sur une clé USB choisie dans l'interface).
 
 ## Installation sur Android (Termux)
 
@@ -33,18 +39,6 @@ Installe Termux depuis F-Droid ou GitHub (pas depuis le Play Store), puis tape :
 
 Android demande l'accès au stockage : accepte.
 Les fichiers sont enregistrés dans `Download/PADESCO Downloader`.
-
-## Mise à jour
-
-Sur Windows :
-
-    git pull
-    .venv\Scripts\python.exe -m pip install -U yt-dlp
-
-Sur Android (Termux) :
-
-    cd ~/padesco-downloader && git pull
-    python -m pip install -U yt-dlp
 
 Licence MIT.
 

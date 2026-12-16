@@ -4,14 +4,25 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 from pathlib import Path
 
 from urllib.parse import unquote, urlparse
 from urllib.request import Request, urlopen
 
-import yt_dlp
-from flask import Flask, jsonify, render_template, request
+if sys.platform == "win32" and __name__ == "__main__":
+    _venv_py = Path(__file__).resolve().parent / ".venv" / "Scripts" / "python.exe"
+    if _venv_py.is_file() and Path(sys.executable).resolve() != _venv_py.resolve():
+        raise SystemExit(subprocess.call([str(_venv_py), *sys.argv]))
+
+try:
+    import yt_dlp
+    from flask import Flask, jsonify, render_template, request
+except ModuleNotFoundError as _missing:
+    raise SystemExit(
+        f"Module manquant ({_missing.name}). Lance d'abord install.bat puis utilise : pdl"
+    ) from None
 
 import download_engine
 import platform_support
