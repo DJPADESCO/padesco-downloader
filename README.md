@@ -4,21 +4,23 @@ Téléchargeur multiplateforme (Android/Termux et Windows) : vidéo, audio, imag
 
 ## Installation sur Windows
 
-Ouvre **PowerShell** et lance :
+Prérequis : Python 3.10+ installé avec l'option **Add python.exe to PATH** (et idéalement **FFmpeg** pour les conversions).
 
-    git clone -b feature/windows-support https://github.com/DJPADESCO/padesco-downloader.git
+Ouvre PowerShell ou l'Invite de commandes dans le dossier du projet, puis lance :
+
+    git clone https://github.com/DJPADESCO/padesco-downloader.git
     cd padesco-downloader
-    .\install.bat
+    install.bat
 
-L'installateur vérifie et installe automatiquement **Python 3** et **FFmpeg** (via `winget`) s'ils manquent, crée un environnement virtuel local (`.venv`) sans modifier le Python global, et crée la commande **`pdl`**.
+L'installateur crée un environnement virtuel local (`.venv`) sans modifier le Python global du système.
 
-Une fois terminé, ouvre un nouveau terminal et tape simplement de n'importe où :
+Lancement :
 
-    pdl
+    pdl.bat
 
-*(Tu peux aussi double-cliquer sur `pdl.bat`.)*
+(Alternative PowerShell : `powershell -ExecutionPolicy Bypass -File install.ps1`)
 
-Les fichiers sont enregistrés par défaut dans `Téléchargements\PADESCO Downloader` (ou sur une clé USB choisie dans l'interface).
+Les fichiers sont enregistrés par défaut dans `Téléchargements\PADESCO Downloader`.
 
 ## Installation sur Android (Termux)
 
