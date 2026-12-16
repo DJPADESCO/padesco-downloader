@@ -207,6 +207,7 @@ async function follow() {
     const bar = make(panel, "progress");
     bar.max = 100;
     const label = make(panel, "p", "", "progress-label");
+    const queueList = make(panel, "ul", "", "meta");
     bar.scrollIntoView({ behavior: "smooth", block: "nearest" });
     let failures = 0;
 
@@ -214,16 +215,26 @@ async function follow() {
         try {
             const state = await (await fetch("/progress")).json();
             failures = 0;
-            bar.value = state.percent;
-            if (state.status === "done") {
+            bar.value = state.percent || 0;
+            queueList.replaceChildren();
+            if (Array.isArray(state.queue) && state.queue.length > 1) {
+                state.queue.forEach((item) => {
+                    const statusLabel = item.status === "done" ? "OK" : item.status === "error" ? "Erreur" : item.status === "queued" ? "En attente" : `${item.percent}%`;
+                    make(queueList, "li", `${item.title} — ${statusLabel}`);
+                });
+            }
+            const hasMore = (state.queued_count || 0) > 0;
+            if (state.status === "done" && !hasMore) {
+                label.classList.remove("error");
                 label.textContent = `Terminé : ${state.message}`;
                 break;
             }
-            if (state.status === "error") {
+            if (state.status === "error" && !hasMore) {
                 label.textContent = state.message;
                 label.classList.add("error");
                 break;
             }
+            label.classList.remove("error");
             label.textContent = `${state.message} ${state.percent} %`;
         } catch {
             failures += 1;
@@ -237,6 +248,7 @@ async function follow() {
     }
 
     setBusy(false);
+    if (typeof loadDestinations === "function") loadDestinations();
 }
 
 async function download(confirmed) {

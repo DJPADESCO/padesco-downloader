@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 import yt_dlp
 from flask import Flask, jsonify, render_template, request
 
+import download_engine
 import platform_support
 
 app = Flask(__name__)
@@ -140,8 +141,15 @@ dest_lock = threading.Lock()
 VIDEO_FORMATS = ("original", "mp4", "mkv", "avi")
 AUDIO_FORMATS = ("original", "mp3", "m4a", "aac", "opus", "vorbis", "flac", "wav")
 BITRATES = ("128", "192", "320")
-job = {"status": "idle", "percent": 0, "message": ""}
-job_lock = threading.Lock()
+job = {"status": "idle", "percent": 0, "message": "", "queue": [], "queued_count": 0}
+
+
+def _sync_job(snapshot):
+    job.clear()
+    job.update(snapshot)
+
+
+download_queue = download_engine.DownloadQueue(on_state_change=_sync_job)
 
 
 def get_active_destination():
@@ -159,19 +167,16 @@ def set_active_destination(new_path):
 @app.route("/destinations", methods=["GET", "POST"])
 def destinations():
     if request.method == "POST":
-        if not job_lock.acquire(blocking=False):
+        if download_queue.is_busy():
             return jsonify(error="Impossible de changer de destination pendant un téléchargement."), 409
-        try:
-            data = request.get_json(silent=True) or {}
-            if not isinstance(data, dict):
-                return jsonify(error="Demande invalide."), 400
-            target = DEFAULT_DOSSIER if data.get("default") is True else data.get("path")
-            status = platform_support.validate_destination(target)
-            if not status["ok"]:
-                return jsonify(error=status["error"]), 400
-            active = set_active_destination(status["path"])
-        finally:
-            job_lock.release()
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify(error="Demande invalide."), 400
+        target = DEFAULT_DOSSIER if data.get("default") is True else data.get("path")
+        status = platform_support.validate_destination(target)
+        if not status["ok"]:
+            return jsonify(error=status["error"]), 400
+        active = set_active_destination(status["path"])
     else:
         active = get_active_destination()
         status = platform_support.validate_destination(active)
@@ -183,6 +188,12 @@ def destinations():
         status=status,
         removable_drives=platform_support.list_removable_drives(),
     )
+
+
+@app.route("/queue/clear", methods=["POST"])
+def clear_queue():
+    download_queue.clear_finished()
+    return jsonify(download_queue.snapshot())
 
 
 def requires_ffmpeg(kind, fmt):
@@ -232,31 +243,42 @@ def build_options(kind, quality, fmt, bitrate, base_dir=None):
             if fmt == "mp3":
                 extract["preferredquality"] = bitrate
             options["postprocessors"].append(extract)
-    if ffmpeg_path:
+    if ffmpeg_path and fmt != "original":
         options["postprocessors"].append({"key": "FFmpegMetadata"})
     return options
 
 
-def run_download(url, options, base_dir=None):
+def run_download(url, options, base_dir=None, job_id=None):
     active_dir = Path(base_dir) if base_dir is not None else get_active_destination()
+
+    def _update(**fields):
+        if job_id is not None:
+            download_queue.update(job_id, **fields)
+        else:
+            job.update(**fields)
 
     def on_progress(data):
         if data["status"] != "downloading":
             return
         total = data.get("total_bytes") or data.get("total_bytes_estimate")
         part = "audio" if data.get("info_dict", {}).get("vcodec") == "none" else "vidéo"
-        job.update(status="downloading", message=f"Téléchargement {part}")
+        fields = {"status": "downloading", "message": f"Téléchargement {part}"}
         if total:
-            job["percent"] = min(100, round(data.get("downloaded_bytes", 0) * 100 / total, 1))
+            fields["percent"] = min(100, round(data.get("downloaded_bytes", 0) * 100 / total, 1))
+        _update(**fields)
 
     def on_process(data):
         if data["status"] == "started":
-            job.update(status="processing", percent=100, message="Traitement du fichier...")
+            _update(status="processing", percent=100, message="Traitement du fichier...")
 
     options["progress_hooks"] = [on_progress]
     options["postprocessor_hooks"] = [on_process]
     platform_support.acquire_wake_lock(app.logger)
     try:
+        dest_status = platform_support.validate_destination(active_dir)
+        if not dest_status["ok"]:
+            raise OSError(dest_status["error"])
+        Path(options["paths"]["home"]).mkdir(parents=True, exist_ok=True)
         with yt_dlp.YoutubeDL(options) as downloader:
             info = downloader.extract_info(url, download=True)
         done = info.get("requested_downloads") or [{}]
@@ -264,18 +286,17 @@ def run_download(url, options, base_dir=None):
         if not path or not Path(path).is_file() or Path(path).stat().st_size == 0:
             raise RuntimeError("fichier final introuvable")
         platform_support.scan_media(path, app.logger)
-        job.update(status="done", percent=100, message=platform_support.format_saved_path(path, active_dir))
+        _update(status="done", percent=100, message=platform_support.format_saved_path(path, active_dir))
     except Exception as error:
         app.logger.exception("download")
         if platform_support.is_destination_disconnected_error(error) or not platform_support.validate_destination(active_dir)["ok"]:
-            job.update(status="error", message="Destination inaccessible ou clé USB retirée pendant le téléchargement. Rebranche la clé et relance.")
+            _update(status="error", message="Destination inaccessible ou clé USB retirée pendant le téléchargement. Rebranche la clé et relance.")
         elif "ffmpeg" in str(error).lower() and not platform_support.is_ffmpeg_available():
-            job.update(status="error", message=platform_support.ffmpeg_missing_message())
+            _update(status="error", message=platform_support.ffmpeg_missing_message())
         else:
-            job.update(status="error", message=f"Le téléchargement a échoué. {platform_support.error_details_hint()}")
+            _update(status="error", message=f"Le téléchargement a échoué. {platform_support.error_details_hint()}")
     finally:
         platform_support.release_wake_lock(app.logger)
-        job_lock.release()
 
 
 def video_details(formats, heights):
@@ -299,68 +320,51 @@ def video_details(formats, heights):
     return {"video": rows, "audio": {"codec": audio.get("acodec"), "bitrate": audio.get("abr")}}
 
 
-def run_direct(source, folder, stem, extension, fmt, base_dir=None):
+def run_direct(source, folder, stem, extension, fmt, base_dir=None, job_id=None):
     active_dir = Path(base_dir) if base_dir is not None else get_active_destination()
     final_extension = extension if fmt == "original" else "." + fmt
     final = folder / (stem + final_extension)
     part = folder / (stem + extension + ".part")
     converted = folder / (stem + ".tmp" + final_extension)
+
+    def _update(**fields):
+        if job_id is not None:
+            download_queue.update(job_id, **fields)
+        else:
+            job.update(**fields)
+
+    def _progress(pct, msg):
+        _update(status="downloading", percent=pct, message=msg)
+
     platform_support.acquire_wake_lock(app.logger)
     try:
+        dest_status = platform_support.validate_destination(active_dir)
+        if not dest_status["ok"]:
+            raise download_engine.DestinationDisconnectedError(dest_status["error"])
+        folder.mkdir(parents=True, exist_ok=True)
         if final.exists():
-            job.update(status="done", percent=100, message=f"Déjà présent : {platform_support.format_saved_path(final, active_dir)}")
+            _update(status="done", percent=100, message=f"Déjà présent : {platform_support.format_saved_path(final, active_dir)}")
             return
-        offset = part.stat().st_size if part.exists() else 0
-        headers = {"User-Agent": "Mozilla/5.0"}
-        if offset:
-            headers["Range"] = f"bytes={offset}-"
-        query = Request(source, headers=headers)
-        with urlopen(query, timeout=30) as response:
-            resumed = False
-            range_total = None
-            if offset > 0 and response.status == 206:
-                parsed_range = platform_support.parse_content_range(response.headers.get("Content-Range"))
-                if parsed_range is None:
-                    raise RuntimeError("En-tête Content-Range manquant ou invalide.")
-                start, _, range_total = parsed_range
-                if start != offset:
-                    raise RuntimeError("Content-Range incompatible pour la reprise.")
-                resumed = True
-            else:
-                offset = 0
-            content_length = response.headers.get("Content-Length")
-            if range_total is not None:
-                total = range_total
-            elif content_length and content_length.isdigit():
-                total = int(content_length) + offset
-            else:
-                total = 0
-            received = offset
-            with open(part, "ab" if resumed else "wb") as output:
-                while chunk := response.read(262144):
-                    output.write(chunk)
-                    received += len(chunk)
-                    job.update(status="downloading", message="Téléchargement")
-                    if total:
-                        job["percent"] = min(100, round(received * 100 / total, 1))
-        if total and received < total:
-            raise RuntimeError("téléchargement incomplet")
+
+        download_engine.download_file_robust(source, part, progress_cb=_progress, opener=urlopen)
+
         same = final_extension == extension or {final_extension, extension} == {".jpg", ".jpeg"}
-        if same:
+        if same or fmt == "original":
             part.replace(final)
         else:
             ffmpeg_path = platform_support.find_ffmpeg()
             if not ffmpeg_path:
                 raise RuntimeError(platform_support.ffmpeg_missing_message())
-            job.update(status="processing", percent=100, message="Conversion de l'image...")
+            _update(status="processing", percent=100, message="Conversion de l'image...")
             quality = ["-q:v", "2"] if fmt == "jpg" else []
             subprocess.run([ffmpeg_path, "-loglevel", "error", "-y", "-i", str(part), "-frames:v", "1", *quality, str(converted)], check=True, timeout=600)
             converted.replace(final)
             part.unlink(missing_ok=True)
-        if not final.is_file():
+
+        if not final.is_file() or final.stat().st_size == 0:
             raise RuntimeError("fichier final introuvable")
         platform_support.scan_media(final, app.logger)
-        job.update(status="done", percent=100, message=platform_support.format_saved_path(final, active_dir))
+        _update(status="done", percent=100, message=platform_support.format_saved_path(final, active_dir))
     except Exception as error:
         app.logger.exception("direct")
         if getattr(error, "code", None) == 416:
@@ -368,19 +372,22 @@ def run_direct(source, folder, stem, extension, fmt, base_dir=None):
                 part.unlink(missing_ok=True)
             except OSError:
                 pass
-        if platform_support.is_destination_disconnected_error(error) or not platform_support.validate_destination(active_dir)["ok"]:
-            job.update(status="error", message="Clé USB ou dossier de destination déconnecté. Rebranche la clé puis relance pour reprendre.")
-        elif "FFmpeg" in str(error):
-            job.update(status="error", message=str(error))
+        if (
+            isinstance(error, download_engine.DestinationDisconnectedError)
+            or platform_support.is_destination_disconnected_error(error)
+            or not platform_support.validate_destination(active_dir)["ok"]
+        ):
+            _update(status="error", message="Clé USB ou dossier de destination déconnecté. Rebranche la clé puis relance pour reprendre.")
+        elif "FFmpeg" in str(error) or "checksum" in str(error).lower():
+            _update(status="error", message=str(error))
         else:
-            job.update(status="error", message="Le téléchargement a échoué. Relance pour reprendre.")
+            _update(status="error", message="Le téléchargement a échoué. Relance pour reprendre.")
     finally:
         try:
             converted.unlink(missing_ok=True)
         except OSError:
             pass
         platform_support.release_wake_lock(app.logger)
-        job_lock.release()
 
 
 def start_direct(data):
@@ -396,9 +403,6 @@ def start_direct(data):
     dest_status = platform_support.validate_destination(active_dir)
     if not dest_status["ok"]:
         return jsonify(error=dest_status["error"]), 400
-    if not job_lock.acquire(blocking=False):
-        return jsonify(error="Un téléchargement est déjà en cours."), 409
-    started = False
     try:
         found = probe_file(url)
         if kind == "image" and not (found and found["mime"].startswith("image/")):
@@ -427,20 +431,25 @@ def start_direct(data):
             return jsonify(error="Espace de stockage insuffisant."), 507
         if size > 500 * 1024 * 1024 and data.get("confirmed") is not True:
             return jsonify(confirm=[f"Fichier volumineux : environ {round(size / 1048576)} Mo."])
-        job.update(status="downloading", percent=0, message="Démarrage...")
-        threading.Thread(target=run_direct, args=(source, folder, stem, extension, fmt, active_dir), daemon=True).start()
-        started = True
-        return jsonify(started=True), 202
+        job_id, position = download_queue.enqueue(
+            f"{stem}{extension}",
+            lambda jid: run_direct(source, folder, stem, extension, fmt, active_dir, job_id=jid),
+        )
+        return jsonify(started=True, queued=position > 0, job_id=job_id, position=position), 202
     except Exception:
         app.logger.exception("direct")
         return jsonify(error="Impossible de préparer le téléchargement."), 500
-    finally:
-        if not started:
-            job_lock.release()
 
 
-def run_playlist(urls, kind, quality, fmt, bitrate, base_dir=None):
+def run_playlist(urls, kind, quality, fmt, bitrate, base_dir=None, job_id=None):
     active_dir = Path(base_dir) if base_dir is not None else get_active_destination()
+
+    def _update(**fields):
+        if job_id is not None:
+            download_queue.update(job_id, **fields)
+        else:
+            job.update(**fields)
+
     platform_support.acquire_wake_lock(app.logger)
     finished = 0
     disconnected = False
@@ -451,18 +460,20 @@ def run_playlist(urls, kind, quality, fmt, bitrate, base_dir=None):
                 break
             prefix = f"{index}/{len(urls)}"
             options = build_options(kind, quality, fmt, bitrate, base_dir=active_dir)
+            Path(options["paths"]["home"]).mkdir(parents=True, exist_ok=True)
 
             def on_progress(data, prefix=prefix):
                 if data["status"] != "downloading":
                     return
                 total = data.get("total_bytes") or data.get("total_bytes_estimate")
-                job.update(status="downloading", message=f"Téléchargement {prefix}")
+                fields = {"status": "downloading", "message": f"Téléchargement {prefix}"}
                 if total:
-                    job["percent"] = min(100, round(data.get("downloaded_bytes", 0) * 100 / total, 1))
+                    fields["percent"] = min(100, round(data.get("downloaded_bytes", 0) * 100 / total, 1))
+                _update(**fields)
 
             def on_process(data, prefix=prefix):
                 if data["status"] == "started":
-                    job.update(status="processing", percent=100, message=f"Traitement {prefix}")
+                    _update(status="processing", percent=100, message=f"Traitement {prefix}")
 
             options["progress_hooks"] = [on_progress]
             options["postprocessor_hooks"] = [on_process]
@@ -480,14 +491,13 @@ def run_playlist(urls, kind, quality, fmt, bitrate, base_dir=None):
                     disconnected = True
                     break
         if disconnected:
-            job.update(status="error", message=f"Clé USB ou destination déconnectée ({finished} sur {len(urls)} terminé(s)). Rebranche la clé et relance.")
+            _update(status="error", message=f"Clé USB ou destination déconnectée ({finished} sur {len(urls)} terminé(s)). Rebranche la clé et relance.")
         elif finished:
-            job.update(status="done", percent=100, message=f"{finished} sur {len(urls)} élément(s)")
+            _update(status="done", percent=100, message=f"{finished} sur {len(urls)} élément(s)")
         else:
-            job.update(status="error", message="Aucun élément n'a pu être téléchargé.")
+            _update(status="error", message="Aucun élément n'a pu être téléchargé.")
     finally:
         platform_support.release_wake_lock(app.logger)
-        job_lock.release()
 
 
 def start_playlist(data):
@@ -522,16 +532,15 @@ def start_playlist(data):
         warnings.append("Au-dessus de 1080p, certains lecteurs peuvent avoir du mal.")
     if warnings and data.get("confirmed") is not True:
         return jsonify(confirm=warnings)
-    if not job_lock.acquire(blocking=False):
-        return jsonify(error="Un téléchargement est déjà en cours."), 409
     try:
-        job.update(status="downloading", percent=0, message="Démarrage...")
-        threading.Thread(target=run_playlist, args=(urls, kind, quality, fmt, bitrate, active_dir), daemon=True).start()
+        job_id, position = download_queue.enqueue(
+            f"Playlist ({len(urls)} éléments)",
+            lambda jid: run_playlist(urls, kind, quality, fmt, bitrate, active_dir, job_id=jid),
+        )
     except Exception:
-        job_lock.release()
         app.logger.exception("playlist")
         return jsonify(error="Impossible de préparer le téléchargement."), 500
-    return jsonify(started=True), 202
+    return jsonify(started=True, queued=position > 0, job_id=job_id, position=position), 202
 
 
 @app.route("/download", methods=["POST"])
@@ -559,9 +568,6 @@ def download():
     dest_status = platform_support.validate_destination(active_dir)
     if not dest_status["ok"]:
         return jsonify(error=dest_status["error"]), 400
-    if not job_lock.acquire(blocking=False):
-        return jsonify(error="Un téléchargement est déjà en cours."), 409
-    started = False
     try:
         options = build_options(kind, quality, fmt, bitrate, base_dir=active_dir)
         Path(options["paths"]["home"]).mkdir(parents=True, exist_ok=True)
@@ -584,21 +590,20 @@ def download():
             warnings.append("La conversion en AVI peut être longue et réduire la qualité.")
         if warnings and data.get("confirmed") is not True:
             return jsonify(confirm=warnings)
-        job.update(status="downloading", percent=0, message="Démarrage...")
-        threading.Thread(target=run_download, args=(url, options, active_dir), daemon=True).start()
-        started = True
-        return jsonify(started=True), 202
+        title = info.get("title") or ("Vidéo" if kind == "video" else "Audio")
+        job_id, position = download_queue.enqueue(
+            title,
+            lambda jid: run_download(url, options, active_dir, job_id=jid),
+        )
+        return jsonify(started=True, queued=position > 0, job_id=job_id, position=position), 202
     except Exception:
         app.logger.exception("download")
         return jsonify(error="Impossible de préparer le téléchargement."), 500
-    finally:
-        if not started:
-            job_lock.release()
 
 
 @app.route("/progress")
 def progress():
-    return jsonify(job)
+    return jsonify(download_queue.snapshot())
 
 
 def open_browser():

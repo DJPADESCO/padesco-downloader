@@ -77,7 +77,6 @@ class Lot2DestinationsTests(unittest.TestCase):
     def test_run_direct_handles_usb_disconnection_cleanly(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            padesco_app.job_lock.acquire()
 
             class DisconnectingResponse:
                 status = 200

@@ -94,7 +94,6 @@ class AppLot1Tests(unittest.TestCase):
             folder = Path(tmp)
             part = folder / "sample.bin.part"
             part.write_bytes(b"01234")
-            padesco_app.job_lock.acquire()
             fake_resp = FakeResponse(
                 b"56789",
                 status=206,
@@ -113,7 +112,6 @@ class AppLot1Tests(unittest.TestCase):
             folder = Path(tmp)
             part = folder / "sample.bin.part"
             part.write_bytes(b"01234")
-            padesco_app.job_lock.acquire()
             fake_resp = FakeResponse(
                 b"56789",
                 status=206,
