@@ -395,3 +395,95 @@ fetch("/progress").then((response) => response.json()).then((state) => {
         follow();
     }
 }).catch(() => {});
+
+const destBox = document.createElement("div");
+destBox.className = "dest-box";
+const destRow = make(destBox, "div", "", "dest-row");
+const destInfo = make(destRow, "span", "Destination : chargement...", "dest-info");
+const destActions = make(destRow, "div", "", "dest-actions");
+const destToggle = make(destActions, "button", "Dossier / USB", "dest-btn");
+const destRefresh = make(destActions, "button", "Rafraîchir", "dest-btn");
+const destPanel = make(destBox, "div", "", "dest-panel");
+destPanel.hidden = true;
+statusText.before(destBox);
+
+function formatFreeSpace(bytes) {
+    if (!bytes && bytes !== 0) return "";
+    if (bytes >= 1073741824) return `${(bytes / 1073741824).toFixed(1)} Go libres`;
+    return `${(bytes / 1048576).toFixed(0)} Mo libres`;
+}
+
+async function selectDestination(payload) {
+    if (busy) return;
+    try {
+        const response = await fetch("/destinations", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+        });
+        const data = await response.json();
+        if (!response.ok) {
+            setStatus(data.error || "Impossible de changer de destination.", true);
+            return;
+        }
+        setStatus("");
+        renderDestinations(data);
+    } catch {
+        setStatus("Impossible de joindre le serveur.", true);
+    }
+}
+
+function renderDestinations(data) {
+    if (data.status && data.status.ok) {
+        const space = formatFreeSpace(data.status.free_bytes);
+        const tag = data.status.removable ? " [Clé USB]" : "";
+        destInfo.textContent = `Dossier${tag} : ${data.current}${space ? ` · ${space}` : ""}`;
+        destInfo.classList.remove("error");
+    } else {
+        destInfo.textContent = `Destination indisponible : ${(data.status && data.status.error) || data.current}`;
+        destInfo.classList.add("error");
+    }
+
+    destPanel.replaceChildren();
+    const chipsRow = make(destPanel, "div", "", "chips");
+    const defChip = make(chipsRow, "button", "Dossier par défaut", "chip");
+    defChip.classList.toggle("selected", Boolean(data.is_default));
+    defChip.addEventListener("click", () => selectDestination({ default: true }));
+
+    (data.removable_drives || []).forEach((drive) => {
+        const space = formatFreeSpace(drive.free_bytes);
+        const label = `${drive.drive} — ${drive.label}${space ? ` (${space})` : ""}`;
+        const chip = make(chipsRow, "button", label, "chip");
+        chip.classList.toggle("selected", data.current === drive.path);
+        chip.disabled = !drive.writable;
+        chip.addEventListener("click", () => selectDestination({ path: drive.path }));
+    });
+
+    const customRow = make(destPanel, "div", "", "dest-custom");
+    const customInput = make(customRow, "input");
+    customInput.type = "text";
+    customInput.placeholder = "Autre dossier (ex. E:\\Musique)";
+    customInput.value = data.is_default ? "" : data.current;
+    const applyBtn = make(customRow, "button", "Appliquer");
+    applyBtn.addEventListener("click", () => {
+        const val = customInput.value.trim();
+        if (val) selectDestination({ path: val });
+    });
+}
+
+async function loadDestinations() {
+    try {
+        const response = await fetch("/destinations");
+        if (!response.ok) return;
+        const data = await response.json();
+        renderDestinations(data);
+    } catch {}
+}
+
+destToggle.addEventListener("click", () => {
+    destPanel.hidden = !destPanel.hidden;
+});
+
+destRefresh.addEventListener("click", loadDestinations);
+
+loadDestinations();

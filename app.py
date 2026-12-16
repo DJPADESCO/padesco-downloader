@@ -13,7 +13,10 @@ from urllib.request import Request, urlopen
 import yt_dlp
 from flask import Flask, jsonify, render_template, request
 
+import platform_support
+
 app = Flask(__name__)
+
 
 def is_public(url):
     host = urlparse(url).hostname
@@ -25,14 +28,17 @@ def is_public(url):
         return False
     return bool(addresses) and all(ipaddress.ip_address(a.split("%")[0]).is_global for a in addresses)
 
+
 @app.route("/")
 def home():
     return render_template("index.html")
+
 
 @app.route("/sw.js")
 def service_worker():
     app.logger.warning("sw.js demandé, origine : %s", request.headers.get("Referer") or request.headers.get("User-Agent"))
     return "", 204
+
 
 def probe_file(url):
     try:
@@ -55,6 +61,7 @@ def probe_file(url):
         "mime": kind,
         "size": int(size) if size and size.isdigit() else None,
     }
+
 
 def probe_media(url):
     options = {
@@ -96,10 +103,15 @@ def probe_media(url):
         "audio": audio,
     }
 
+
+SERVER_PORT = platform_support.DEFAULT_PORT
+
+
 @app.before_request
 def check_host():
-    if request.host not in ("127.0.0.1:8765", "localhost:8765"):
+    if not platform_support.is_local_host(request.host, SERVER_PORT):
         return jsonify(error="Accès refusé."), 403
+
 
 @app.route("/analyze", methods=["POST"])
 def analyze():
@@ -121,15 +133,72 @@ def analyze():
         app.logger.exception("analyze")
         return jsonify(error="L'analyse a échoué."), 500
 
-DOSSIER = Path.home() / "storage" / "downloads" / "PADESCO Downloader"
+
+DEFAULT_DOSSIER = platform_support.get_download_dir()
+DOSSIER = DEFAULT_DOSSIER
+dest_lock = threading.Lock()
 VIDEO_FORMATS = ("original", "mp4", "mkv", "avi")
 AUDIO_FORMATS = ("original", "mp3", "m4a", "aac", "opus", "vorbis", "flac", "wav")
 BITRATES = ("128", "192", "320")
 job = {"status": "idle", "percent": 0, "message": ""}
 job_lock = threading.Lock()
 
-def build_options(kind, quality, fmt, bitrate):
-    folder = DOSSIER / ("Videos" if kind == "video" else "Audios")
+
+def get_active_destination():
+    with dest_lock:
+        return Path(DOSSIER)
+
+
+def set_active_destination(new_path):
+    global DOSSIER
+    with dest_lock:
+        DOSSIER = Path(new_path)
+        return DOSSIER
+
+
+@app.route("/destinations", methods=["GET", "POST"])
+def destinations():
+    if request.method == "POST":
+        if not job_lock.acquire(blocking=False):
+            return jsonify(error="Impossible de changer de destination pendant un téléchargement."), 409
+        try:
+            data = request.get_json(silent=True) or {}
+            if not isinstance(data, dict):
+                return jsonify(error="Demande invalide."), 400
+            target = DEFAULT_DOSSIER if data.get("default") is True else data.get("path")
+            status = platform_support.validate_destination(target)
+            if not status["ok"]:
+                return jsonify(error=status["error"]), 400
+            active = set_active_destination(status["path"])
+        finally:
+            job_lock.release()
+    else:
+        active = get_active_destination()
+        status = platform_support.validate_destination(active)
+
+    return jsonify(
+        current=str(active),
+        default=str(DEFAULT_DOSSIER),
+        is_default=str(active) == str(DEFAULT_DOSSIER),
+        status=status,
+        removable_drives=platform_support.list_removable_drives(),
+    )
+
+
+def requires_ffmpeg(kind, fmt):
+    if kind == "image":
+        return fmt != "original"
+    if kind == "audio":
+        return fmt != "original"
+    if kind == "video":
+        return fmt in ("mp4", "mkv", "avi")
+    return False
+
+
+def build_options(kind, quality, fmt, bitrate, base_dir=None):
+    target_dir = Path(base_dir) if base_dir is not None else get_active_destination()
+    folder = target_dir / ("Videos" if kind == "video" else "Audios")
+    ffmpeg_path = platform_support.find_ffmpeg()
     options = {
         "quiet": True,
         "no_warnings": True,
@@ -140,6 +209,8 @@ def build_options(kind, quality, fmt, bitrate):
         "paths": {"home": str(folder)},
         "postprocessors": [],
     }
+    if ffmpeg_path:
+        options["ffmpeg_location"] = str(Path(ffmpeg_path).parent)
     if kind == "video":
         limit = f"[height<={quality}]" if quality else ""
         options["format"] = f"bv*{limit}+ba/b{limit}"
@@ -161,10 +232,14 @@ def build_options(kind, quality, fmt, bitrate):
             if fmt == "mp3":
                 extract["preferredquality"] = bitrate
             options["postprocessors"].append(extract)
-    options["postprocessors"].append({"key": "FFmpegMetadata"})
+    if ffmpeg_path:
+        options["postprocessors"].append({"key": "FFmpegMetadata"})
     return options
 
-def run_download(url, options):
+
+def run_download(url, options, base_dir=None):
+    active_dir = Path(base_dir) if base_dir is not None else get_active_destination()
+
     def on_progress(data):
         if data["status"] != "downloading":
             return
@@ -180,43 +255,28 @@ def run_download(url, options):
 
     options["progress_hooks"] = [on_progress]
     options["postprocessor_hooks"] = [on_process]
-    try:
-        subprocess.run(["termux-wake-lock"], check=False, timeout=5)
-    except Exception:
-        app.logger.warning("termux-wake-lock indisponible")
+    platform_support.acquire_wake_lock(app.logger)
     try:
         with yt_dlp.YoutubeDL(options) as downloader:
             info = downloader.extract_info(url, download=True)
         done = info.get("requested_downloads") or [{}]
         path = done[0].get("filepath")
-        if not path or not Path(path).is_file():
+        if not path or not Path(path).is_file() or Path(path).stat().st_size == 0:
             raise RuntimeError("fichier final introuvable")
-        scan(path)
-        job.update(status="done", percent=100, message=str(Path(path).relative_to(DOSSIER.parent)))
-    except Exception:
+        platform_support.scan_media(path, app.logger)
+        job.update(status="done", percent=100, message=platform_support.format_saved_path(path, active_dir))
+    except Exception as error:
         app.logger.exception("download")
-        job.update(status="error", message="Le téléchargement a échoué. Détails dans Termux.")
+        if platform_support.is_destination_disconnected_error(error) or not platform_support.validate_destination(active_dir)["ok"]:
+            job.update(status="error", message="Destination inaccessible ou clé USB retirée pendant le téléchargement. Rebranche la clé et relance.")
+        elif "ffmpeg" in str(error).lower() and not platform_support.is_ffmpeg_available():
+            job.update(status="error", message=platform_support.ffmpeg_missing_message())
+        else:
+            job.update(status="error", message=f"Le téléchargement a échoué. {platform_support.error_details_hint()}")
     finally:
-        try:
-            subprocess.run(["termux-wake-unlock"], check=False, timeout=5)
-        except Exception:
-            app.logger.warning("termux-wake-unlock indisponible")
+        platform_support.release_wake_lock(app.logger)
         job_lock.release()
 
-def scan(path):
-    try:
-        subprocess.run(
-            ["am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE", "-d", Path(path).resolve().as_uri()],
-            check=False, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-    except Exception:
-        app.logger.warning("scan média indisponible")
-
-def wake(command):
-    try:
-        subprocess.run([command], check=False, timeout=5)
-    except Exception:
-        app.logger.warning("%s indisponible", command)
 
 def video_details(formats, heights):
     sound = [f for f in formats if f.get("vcodec") == "none" and f.get("acodec") != "none"]
@@ -238,15 +298,17 @@ def video_details(formats, heights):
         })
     return {"video": rows, "audio": {"codec": audio.get("acodec"), "bitrate": audio.get("abr")}}
 
-def run_direct(source, folder, stem, extension, fmt):
+
+def run_direct(source, folder, stem, extension, fmt, base_dir=None):
+    active_dir = Path(base_dir) if base_dir is not None else get_active_destination()
     final_extension = extension if fmt == "original" else "." + fmt
     final = folder / (stem + final_extension)
     part = folder / (stem + extension + ".part")
     converted = folder / (stem + ".tmp" + final_extension)
-    wake("termux-wake-lock")
+    platform_support.acquire_wake_lock(app.logger)
     try:
         if final.exists():
-            job.update(status="done", percent=100, message=f"Déjà présent : {final.relative_to(DOSSIER.parent)}")
+            job.update(status="done", percent=100, message=f"Déjà présent : {platform_support.format_saved_path(final, active_dir)}")
             return
         offset = part.stat().st_size if part.exists() else 0
         headers = {"User-Agent": "Mozilla/5.0"}
@@ -254,11 +316,25 @@ def run_direct(source, folder, stem, extension, fmt):
             headers["Range"] = f"bytes={offset}-"
         query = Request(source, headers=headers)
         with urlopen(query, timeout=30) as response:
-            resumed = offset > 0 and response.status == 206
-            if not resumed:
+            resumed = False
+            range_total = None
+            if offset > 0 and response.status == 206:
+                parsed_range = platform_support.parse_content_range(response.headers.get("Content-Range"))
+                if parsed_range is None:
+                    raise RuntimeError("En-tête Content-Range manquant ou invalide.")
+                start, _, range_total = parsed_range
+                if start != offset:
+                    raise RuntimeError("Content-Range incompatible pour la reprise.")
+                resumed = True
+            else:
                 offset = 0
-            total = int(response.headers.get("Content-Length") or 0)
-            total = total + offset if total else 0
+            content_length = response.headers.get("Content-Length")
+            if range_total is not None:
+                total = range_total
+            elif content_length and content_length.isdigit():
+                total = int(content_length) + offset
+            else:
+                total = 0
             received = offset
             with open(part, "ab" if resumed else "wb") as output:
                 while chunk := response.read(262144):
@@ -273,22 +349,39 @@ def run_direct(source, folder, stem, extension, fmt):
         if same:
             part.replace(final)
         else:
+            ffmpeg_path = platform_support.find_ffmpeg()
+            if not ffmpeg_path:
+                raise RuntimeError(platform_support.ffmpeg_missing_message())
             job.update(status="processing", percent=100, message="Conversion de l'image...")
             quality = ["-q:v", "2"] if fmt == "jpg" else []
-            subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(part), "-frames:v", "1", *quality, str(converted)], check=True, timeout=600)
+            subprocess.run([ffmpeg_path, "-loglevel", "error", "-y", "-i", str(part), "-frames:v", "1", *quality, str(converted)], check=True, timeout=600)
             converted.replace(final)
             part.unlink(missing_ok=True)
-        scan(final)
-        job.update(status="done", percent=100, message=str(final.relative_to(DOSSIER.parent)))
+        if not final.is_file():
+            raise RuntimeError("fichier final introuvable")
+        platform_support.scan_media(final, app.logger)
+        job.update(status="done", percent=100, message=platform_support.format_saved_path(final, active_dir))
     except Exception as error:
         app.logger.exception("direct")
         if getattr(error, "code", None) == 416:
-            part.unlink(missing_ok=True)
-        job.update(status="error", message="Le téléchargement a échoué. Relance pour reprendre.")
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if platform_support.is_destination_disconnected_error(error) or not platform_support.validate_destination(active_dir)["ok"]:
+            job.update(status="error", message="Clé USB ou dossier de destination déconnecté. Rebranche la clé puis relance pour reprendre.")
+        elif "FFmpeg" in str(error):
+            job.update(status="error", message=str(error))
+        else:
+            job.update(status="error", message="Le téléchargement a échoué. Relance pour reprendre.")
     finally:
-        converted.unlink(missing_ok=True)
-        wake("termux-wake-unlock")
+        try:
+            converted.unlink(missing_ok=True)
+        except OSError:
+            pass
+        platform_support.release_wake_lock(app.logger)
         job_lock.release()
+
 
 def start_direct(data):
     url = str(data.get("url", "")).strip()
@@ -297,6 +390,12 @@ def start_direct(data):
     allowed = ("original", "jpg", "png") if kind == "image" else ("original",)
     if urlparse(url).scheme not in ("http", "https") or fmt not in allowed or not is_public(url):
         return jsonify(error="Demande invalide."), 400
+    if requires_ffmpeg(kind, fmt) and not platform_support.is_ffmpeg_available():
+        return jsonify(error=platform_support.ffmpeg_missing_message()), 422
+    active_dir = get_active_destination()
+    dest_status = platform_support.validate_destination(active_dir)
+    if not dest_status["ok"]:
+        return jsonify(error=dest_status["error"]), 400
     if not job_lock.acquire(blocking=False):
         return jsonify(error="Un téléchargement est déjà en cours."), 409
     started = False
@@ -319,10 +418,9 @@ def start_direct(data):
             extension = Path(found["title"]).suffix.lower() or mimetypes.guess_extension(found["mime"]) or ".bin"
         else:
             return jsonify(error="Ce lien n'est pas un fichier direct."), 400
-        stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name).strip(" .")
-        stem = stem.encode()[:150].decode(errors="ignore") or "fichier"
+        stem = platform_support.sanitize_filename_stem(name)
         extension = re.sub(r"[^.a-z0-9]", "", extension)[:10] or ".bin"
-        folder = DOSSIER / ("Images" if kind == "image" else "Documents")
+        folder = active_dir / ("Images" if kind == "image" else "Documents")
         folder.mkdir(parents=True, exist_ok=True)
         size = found["size"] or 0
         if size * 2.2 > shutil.disk_usage(folder).free:
@@ -330,7 +428,7 @@ def start_direct(data):
         if size > 500 * 1024 * 1024 and data.get("confirmed") is not True:
             return jsonify(confirm=[f"Fichier volumineux : environ {round(size / 1048576)} Mo."])
         job.update(status="downloading", percent=0, message="Démarrage...")
-        threading.Thread(target=run_direct, args=(source, folder, stem, extension, fmt), daemon=True).start()
+        threading.Thread(target=run_direct, args=(source, folder, stem, extension, fmt, active_dir), daemon=True).start()
         started = True
         return jsonify(started=True), 202
     except Exception:
@@ -340,13 +438,19 @@ def start_direct(data):
         if not started:
             job_lock.release()
 
-def run_playlist(urls, kind, quality, fmt, bitrate):
-    wake("termux-wake-lock")
+
+def run_playlist(urls, kind, quality, fmt, bitrate, base_dir=None):
+    active_dir = Path(base_dir) if base_dir is not None else get_active_destination()
+    platform_support.acquire_wake_lock(app.logger)
     finished = 0
+    disconnected = False
     try:
         for index, url in enumerate(urls, 1):
+            if not platform_support.validate_destination(active_dir)["ok"]:
+                disconnected = True
+                break
             prefix = f"{index}/{len(urls)}"
-            options = build_options(kind, quality, fmt, bitrate)
+            options = build_options(kind, quality, fmt, bitrate, base_dir=active_dir)
 
             def on_progress(data, prefix=prefix):
                 if data["status"] != "downloading":
@@ -366,19 +470,25 @@ def run_playlist(urls, kind, quality, fmt, bitrate):
                 with yt_dlp.YoutubeDL(options) as downloader:
                     info = downloader.extract_info(url, download=True)
                 path = (info.get("requested_downloads") or [{}])[0].get("filepath")
-                if not path or not Path(path).is_file():
+                if not path or not Path(path).is_file() or Path(path).stat().st_size == 0:
                     raise RuntimeError("fichier final introuvable")
-                scan(path)
+                platform_support.scan_media(path, app.logger)
                 finished += 1
-            except Exception:
+            except Exception as error:
                 app.logger.exception("playlist")
-        if finished:
+                if platform_support.is_destination_disconnected_error(error) or not platform_support.validate_destination(active_dir)["ok"]:
+                    disconnected = True
+                    break
+        if disconnected:
+            job.update(status="error", message=f"Clé USB ou destination déconnectée ({finished} sur {len(urls)} terminé(s)). Rebranche la clé et relance.")
+        elif finished:
             job.update(status="done", percent=100, message=f"{finished} sur {len(urls)} élément(s)")
         else:
             job.update(status="error", message="Aucun élément n'a pu être téléchargé.")
     finally:
-        wake("termux-wake-unlock")
+        platform_support.release_wake_lock(app.logger)
         job_lock.release()
+
 
 def start_playlist(data):
     urls = data.get("urls")
@@ -392,10 +502,16 @@ def start_playlist(data):
             or not urls or len(urls) > 200
             or not all(isinstance(u, str) and urlparse(u.strip()).scheme in ("http", "https") for u in urls)):
         return jsonify(error="Demande invalide."), 400
+    if requires_ffmpeg(kind, fmt) and not platform_support.is_ffmpeg_available():
+        return jsonify(error=platform_support.ffmpeg_missing_message()), 422
     urls = list(dict.fromkeys(u.strip() for u in urls))
     if not all(is_public(u) for u in urls):
         return jsonify(error="Ce lien n'est pas autorisé."), 400
-    folder = DOSSIER / ("Videos" if kind == "video" else "Audios")
+    active_dir = get_active_destination()
+    dest_status = platform_support.validate_destination(active_dir)
+    if not dest_status["ok"]:
+        return jsonify(error=dest_status["error"]), 400
+    folder = active_dir / ("Videos" if kind == "video" else "Audios")
     folder.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(folder).free < 1024 ** 3:
         return jsonify(error="Espace de stockage insuffisant."), 507
@@ -410,12 +526,13 @@ def start_playlist(data):
         return jsonify(error="Un téléchargement est déjà en cours."), 409
     try:
         job.update(status="downloading", percent=0, message="Démarrage...")
-        threading.Thread(target=run_playlist, args=(urls, kind, quality, fmt, bitrate), daemon=True).start()
+        threading.Thread(target=run_playlist, args=(urls, kind, quality, fmt, bitrate, active_dir), daemon=True).start()
     except Exception:
         job_lock.release()
         app.logger.exception("playlist")
         return jsonify(error="Impossible de préparer le téléchargement."), 500
     return jsonify(started=True), 202
+
 
 @app.route("/download", methods=["POST"])
 def download():
@@ -436,11 +553,17 @@ def download():
             or fmt not in allowed[kind] or bitrate not in BITRATES
             or not (quality is None or type(quality) is int and 0 < quality <= 8640)):
         return jsonify(error="Demande invalide."), 400
+    if requires_ffmpeg(kind, fmt) and not platform_support.is_ffmpeg_available():
+        return jsonify(error=platform_support.ffmpeg_missing_message()), 422
+    active_dir = get_active_destination()
+    dest_status = platform_support.validate_destination(active_dir)
+    if not dest_status["ok"]:
+        return jsonify(error=dest_status["error"]), 400
     if not job_lock.acquire(blocking=False):
         return jsonify(error="Un téléchargement est déjà en cours."), 409
     started = False
     try:
-        options = build_options(kind, quality, fmt, bitrate)
+        options = build_options(kind, quality, fmt, bitrate, base_dir=active_dir)
         Path(options["paths"]["home"]).mkdir(parents=True, exist_ok=True)
         with yt_dlp.YoutubeDL(options) as downloader:
             info = downloader.extract_info(url, download=False)
@@ -450,7 +573,7 @@ def download():
         size = sum(p.get("filesize") or p.get("filesize_approx") or 0 for p in parts)
         if fmt in ("wav", "flac"):
             size = max(size, int((info.get("duration") or 0) * 192000))
-        if size * 2.2 > shutil.disk_usage(DOSSIER).free:
+        if size * 2.2 > shutil.disk_usage(active_dir).free:
             return jsonify(error="Espace de stockage insuffisant."), 507
         warnings = []
         if size > 500 * 1024 * 1024:
@@ -462,7 +585,7 @@ def download():
         if warnings and data.get("confirmed") is not True:
             return jsonify(confirm=warnings)
         job.update(status="downloading", percent=0, message="Démarrage...")
-        threading.Thread(target=run_download, args=(url, options), daemon=True).start()
+        threading.Thread(target=run_download, args=(url, options, active_dir), daemon=True).start()
         started = True
         return jsonify(started=True), 202
     except Exception:
@@ -472,15 +595,18 @@ def download():
         if not started:
             job_lock.release()
 
+
 @app.route("/progress")
 def progress():
     return jsonify(job)
 
+
 def open_browser():
-    subprocess.run(["termux-open-url", "http://127.0.0.1:8765"], check=False)
+    platform_support.open_browser(f"http://{platform_support.DEFAULT_HOST}:{SERVER_PORT}")
+
 
 if __name__ == "__main__":
     timer = threading.Timer(5, open_browser)
     timer.daemon = True
     timer.start()
-    app.run(host="127.0.0.1", port=8765, debug=False)
+    app.run(host=platform_support.DEFAULT_HOST, port=SERVER_PORT, debug=False)

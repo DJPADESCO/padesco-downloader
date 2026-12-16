@@ -426,3 +426,73 @@ button.chip {
 #result .actions {
     margin-top: 14px;
 }
+
+.dest-box {
+    margin-top: 14px;
+    padding: 12px 14px;
+    background: #ffffff;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    font-size: 13px;
+}
+
+.dest-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.dest-info {
+    color: var(--navy);
+    word-break: break-all;
+}
+
+.dest-info.error {
+    color: var(--red);
+    font-weight: bold;
+}
+
+.dest-actions {
+    display: flex;
+    gap: 6px;
+}
+
+.dest-btn {
+    padding: 6px 12px;
+    font-size: 12px;
+    background: var(--light);
+    color: var(--navy);
+    border: 1px solid var(--line);
+    cursor: pointer;
+}
+
+.dest-panel {
+    margin-top: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.dest-panel[hidden] {
+    display: none;
+}
+
+.dest-custom {
+    display: flex;
+    gap: 8px;
+}
+
+.dest-custom input {
+    padding: 10px 12px;
+    font-size: 14px;
+}
+
+.dest-custom button {
+    padding: 10px 14px;
+    font-size: 13px;
+    background: var(--blue);
+    color: #ffffff;
+    cursor: pointer;
+}
