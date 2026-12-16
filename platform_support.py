@@ -222,6 +222,58 @@ def is_destination_disconnected_error(error):
     return False
 
 
+
+def pick_folder(initial_dir=None):
+    if is_android():
+        raise RuntimeError("La sélection visuelle de dossier n'est pas disponible sur Android/Termux.")
+    if is_windows():
+        safe_initial = str(initial_dir or "").replace("'", "''")
+        script = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog; "
+            "$dlg.Description = 'Choisis le dossier ou la cle USB de destination'; "
+            "$dlg.ShowNewFolderButton = $true; "
+        )
+        if safe_initial:
+            script += f"if (Test-Path -LiteralPath '{safe_initial}') {{ $dlg.SelectedPath = '{safe_initial}' }}; "
+        script += (
+            "$top = New-Object System.Windows.Forms.Form; "
+            "$top.TopMost = $true; "
+            "$result = $dlg.ShowDialog($top); "
+            "$top.Dispose(); "
+            "if ($result -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }"
+        )
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-STA", "-Command", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=120,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError("Impossible d'ouvrir la fenêtre de choix de dossier.")
+        chosen = proc.stdout.strip()
+        return chosen or None
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        try:
+            chosen = filedialog.askdirectory(
+                initialdir=str(initial_dir) if initial_dir else None,
+                title="Choisis le dossier de destination",
+            )
+        finally:
+            root.destroy()
+        return chosen or None
+    except Exception as error:
+        raise RuntimeError("Impossible d'ouvrir la fenêtre de choix de dossier.") from error
+
 def open_browser(url=f"http://{DEFAULT_HOST}:{DEFAULT_PORT}"):
     if is_android():
         subprocess.run(["termux-open-url", url], check=False)

@@ -100,5 +100,22 @@ class Lot2DestinationsTests(unittest.TestCase):
             self.assertFalse((folder / "file.bin").exists())
 
 
+    def test_pick_folder_windows_uses_powershell_dialog(self):
+        fake_proc = SimpleNamespace(returncode=0, stdout="E:\\Videos\\PADESCO\n", stderr="")
+        with mock.patch.object(platform_support, "is_android", return_value=False), \
+             mock.patch.object(platform_support, "is_windows", return_value=True), \
+             mock.patch.object(platform_support.subprocess, "run", return_value=fake_proc) as run_mock:
+            chosen = platform_support.pick_folder("C:\\Users\\USER\\Downloads")
+            self.assertEqual(chosen, "E:\\Videos\\PADESCO")
+            cmd = run_mock.call_args.args[0]
+            self.assertEqual(cmd[0], "powershell")
+            self.assertIn("-STA", cmd)
+
+    def test_pick_folder_android_raises_clear_error(self):
+        with mock.patch.object(platform_support, "is_android", return_value=True):
+            with self.assertRaises(RuntimeError):
+                platform_support.pick_folder()
+
+
 if __name__ == "__main__":
     unittest.main()

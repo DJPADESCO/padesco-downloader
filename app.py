@@ -201,6 +201,39 @@ def destinations():
     )
 
 
+@app.route("/destinations/browse", methods=["POST"])
+def browse_destination():
+    if download_queue.is_busy():
+        return jsonify(error="Impossible de changer de destination pendant un téléchargement."), 409
+    current = get_active_destination()
+    try:
+        picked = platform_support.pick_folder(str(current))
+    except Exception as error:
+        app.logger.exception("browse_destination")
+        return jsonify(error=str(error)), 500
+    if not picked:
+        return jsonify(
+            cancelled=True,
+            current=str(current),
+            default=str(DEFAULT_DOSSIER),
+            is_default=str(current) == str(DEFAULT_DOSSIER),
+            status=platform_support.validate_destination(current),
+            removable_drives=platform_support.list_removable_drives(),
+        )
+    status = platform_support.validate_destination(picked)
+    if not status["ok"]:
+        return jsonify(error=status["error"]), 400
+    active = set_active_destination(status["path"])
+    return jsonify(
+        cancelled=False,
+        current=str(active),
+        default=str(DEFAULT_DOSSIER),
+        is_default=str(active) == str(DEFAULT_DOSSIER),
+        status=status,
+        removable_drives=platform_support.list_removable_drives(),
+    )
+
+
 @app.route("/queue/clear", methods=["POST"])
 def clear_queue():
     download_queue.clear_finished()

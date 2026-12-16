@@ -413,6 +413,7 @@ destBox.className = "dest-box";
 const destRow = make(destBox, "div", "", "dest-row");
 const destInfo = make(destRow, "span", "Destination : chargement...", "dest-info");
 const destActions = make(destRow, "div", "", "dest-actions");
+const destBrowse = make(destActions, "button", "Choisir un dossier…", "dest-btn");
 const destToggle = make(destActions, "button", "Dossier / USB", "dest-btn");
 const destRefresh = make(destActions, "button", "Rafraîchir", "dest-btn");
 const destPanel = make(destBox, "div", "", "dest-panel");
@@ -491,6 +492,28 @@ async function loadDestinations() {
         renderDestinations(data);
     } catch {}
 }
+
+async function browseDestination() {
+    if (busy) return;
+    destBrowse.disabled = true;
+    setStatus("Ouverture de la fenêtre de choix de dossier...");
+    try {
+        const response = await fetch("/destinations/browse", { method: "POST" });
+        const data = await response.json();
+        if (!response.ok) {
+            setStatus(data.error || "Impossible d'ouvrir la fenêtre.", true);
+            return;
+        }
+        setStatus("");
+        renderDestinations(data);
+    } catch {
+        setStatus("Impossible de joindre le serveur.", true);
+    } finally {
+        destBrowse.disabled = false;
+    }
+}
+
+destBrowse.addEventListener("click", browseDestination);
 
 destToggle.addEventListener("click", () => {
     destPanel.hidden = !destPanel.hidden;
