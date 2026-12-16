@@ -229,5 +229,54 @@ class Lot3EngineTests(unittest.TestCase):
                 self.assertEqual(a_opts["postprocessors"], [])
 
 
+    def test_playlist_stops_safely_at_one_gib_margin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            vid1 = dest / "Videos" / "v1.mp4"
+            vid1.parent.mkdir(parents=True, exist_ok=True)
+            vid1.write_bytes(b"valid-video-1")
+
+            # 1er appel: 1.2 Go libres (vid1 = 100 Mo -> reste 1.1 Go >= 1 Go -> OK)
+            # 2e appel: 1.05 Go libres (vid2 = 200 Mo -> reste 0.85 Go < 1 Go -> arret propre)
+            free_values = iter([
+                int(1.2 * 1024 ** 3),
+                int(1.05 * 1024 ** 3),
+            ])
+
+            def fake_validate(_path):
+                return {"ok": True, "path": str(dest), "free_bytes": next(free_values), "removable": True, "label": "USB"}
+
+            class FakeYDL:
+                call_count = 0
+
+                def __init__(self, opts):
+                    self.opts = opts
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def extract_info(self, url, download=False):
+                    if not download:
+                        if "v1" in url:
+                            return {"filesize": 100 * 1024 * 1024}
+                        return {"filesize": 200 * 1024 * 1024}
+                    FakeYDL.call_count += 1
+                    return {"requested_downloads": [{"filepath": str(vid1)}]}
+
+            with mock.patch.object(padesco_app.platform_support, "validate_destination", side_effect=fake_validate),                  mock.patch.object(padesco_app.platform_support, "is_android", return_value=False),                  mock.patch.object(padesco_app.yt_dlp, "YoutubeDL", FakeYDL):
+                padesco_app.run_playlist(
+                    ["https://example.com/v1", "https://example.com/v2"],
+                    "video", 720, "mp4", "192", base_dir=dest
+                )
+
+            self.assertEqual(FakeYDL.call_count, 1)
+            self.assertEqual(padesco_app.job["status"], "error")
+            self.assertIn("marge de 1 Go", padesco_app.job["message"])
+            self.assertIn("1 sur 2", padesco_app.job["message"])
+
+
 if __name__ == "__main__":
     unittest.main()

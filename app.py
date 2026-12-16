@@ -485,6 +485,19 @@ def start_direct(data):
         return jsonify(error="Impossible de préparer le téléchargement."), 500
 
 
+MIN_FREE_MARGIN_BYTES = 1024 ** 3
+
+
+def _estimate_media_size(info, fmt):
+    if not isinstance(info, dict):
+        return 0
+    parts = info.get("requested_formats") or [info]
+    size = sum((p.get("filesize") or p.get("filesize_approx") or 0) for p in parts)
+    if fmt in ("wav", "flac"):
+        size = max(size, int((info.get("duration") or 0) * 192000))
+    return size
+
+
 def run_playlist(urls, kind, quality, fmt, bitrate, base_dir=None, job_id=None):
     active_dir = Path(base_dir) if base_dir is not None else get_active_destination()
 
@@ -497,10 +510,16 @@ def run_playlist(urls, kind, quality, fmt, bitrate, base_dir=None, job_id=None):
     platform_support.acquire_wake_lock(app.logger)
     finished = 0
     disconnected = False
+    stopped_low_space = False
     try:
         for index, url in enumerate(urls, 1):
-            if not platform_support.validate_destination(active_dir)["ok"]:
+            dest_check = platform_support.validate_destination(active_dir)
+            if not dest_check["ok"]:
                 disconnected = True
+                break
+            free_bytes = dest_check.get("free_bytes", 0)
+            if free_bytes <= MIN_FREE_MARGIN_BYTES:
+                stopped_low_space = True
                 break
             prefix = f"{index}/{len(urls)}"
             options = build_options(kind, quality, fmt, bitrate, base_dir=active_dir)
@@ -523,6 +542,11 @@ def run_playlist(urls, kind, quality, fmt, bitrate, base_dir=None, job_id=None):
             options["postprocessor_hooks"] = [on_process]
             try:
                 with yt_dlp.YoutubeDL(options) as downloader:
+                    preview = downloader.extract_info(url, download=False)
+                    est_size = _estimate_media_size(preview, fmt)
+                    if est_size and (free_bytes - est_size) < MIN_FREE_MARGIN_BYTES:
+                        stopped_low_space = True
+                        break
                     info = downloader.extract_info(url, download=True)
                 path = (info.get("requested_downloads") or [{}])[0].get("filepath")
                 if not path or not Path(path).is_file() or Path(path).stat().st_size == 0:
@@ -536,6 +560,8 @@ def run_playlist(urls, kind, quality, fmt, bitrate, base_dir=None, job_id=None):
                     break
         if disconnected:
             _update(status="error", message=f"Clé USB ou destination déconnectée ({finished} sur {len(urls)} terminé(s)). Rebranche la clé et relance.")
+        elif stopped_low_space:
+            _update(status="error", message=f"Arrêt par sécurité (marge de 1 Go atteinte) : {finished} sur {len(urls)} élément(s) enregistré(s) sans corruption.")
         elif finished:
             _update(status="done", percent=100, message=f"{finished} sur {len(urls)} élément(s)")
         else:
@@ -570,8 +596,9 @@ def start_playlist(data):
     if shutil.disk_usage(folder).free < 1024 ** 3:
         return jsonify(error="Espace de stockage insuffisant."), 507
     warnings = []
+    free_gb = round(shutil.disk_usage(folder).free / (1024 ** 3), 1)
     if len(urls) > 10:
-        warnings.append(f"{len(urls)} éléments : le téléchargement peut être long et occuper beaucoup d'espace.")
+        warnings.append(f"{len(urls)} éléments · Espace libre : {free_gb} Go (arrêt automatique s'il reste moins de 1 Go).")
     if kind == "video" and (quality is None or quality > 1080):
         warnings.append("Au-dessus de 1080p, certains lecteurs peuvent avoir du mal.")
     if warnings and data.get("confirmed") is not True:
