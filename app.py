@@ -270,6 +270,8 @@ def build_options(kind, quality, fmt, bitrate, base_dir=None):
         "noplaylist": True,
         "windowsfilenames": True,
         "continuedl": True,
+        "concurrent_fragment_downloads": 4,
+        "http_chunk_size": 10 * 1024 * 1024,
         "socket_timeout": 20,
         "paths": {"home": str(folder)},
         "postprocessors": [],

@@ -40,6 +40,8 @@ class ResumeAndTabsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             opts = padesco_app.build_options("video", 720, "original", "192", base_dir=tmp)
             self.assertTrue(opts.get("continuedl"))
+            self.assertEqual(opts.get("concurrent_fragment_downloads"), 4)
+            self.assertEqual(opts.get("http_chunk_size"), 10 * 1024 * 1024)
 
     def test_is_server_running_detects_listening_and_closed_port(self):
         with mock.patch.object(padesco_app.socket, "create_connection") as conn_mock:
