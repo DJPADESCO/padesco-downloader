@@ -399,3 +399,82 @@ class DownloadQueue:
                         self._active_id = None
                 self._sync_global_state()
                 self._queue.task_done()
+
+
+class PersistentStateStore:
+    def __init__(self, path):
+        self.path = Path(path)
+        self._lock = threading.Lock()
+        self._data = {"jobs": [], "last_destination": None}
+        self._load()
+
+    def _load(self):
+        if not self.path.is_file():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                jobs = raw.get("jobs")
+                self._data["jobs"] = jobs if isinstance(jobs, list) else []
+                last_dest = raw.get("last_destination")
+                self._data["last_destination"] = str(last_dest) if last_dest else None
+        except Exception:
+            self._data = {"jobs": [], "last_destination": None}
+
+    def _save_locked(self):
+        tmp = Path(str(self.path) + ".tmp")
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def get_last_destination(self):
+        with self._lock:
+            return self._data.get("last_destination")
+
+    def set_last_destination(self, path):
+        with self._lock:
+            self._data["last_destination"] = str(path) if path else None
+            self._save_locked()
+
+    def list_jobs(self):
+        with self._lock:
+            return [dict(j) for j in self._data["jobs"]]
+
+    def upsert_job(self, record):
+        key = record.get("state_id")
+        if not key:
+            return
+        with self._lock:
+            for idx, existing in enumerate(self._data["jobs"]):
+                if existing.get("state_id") == key:
+                    self._data["jobs"][idx] = dict(record)
+                    break
+            else:
+                self._data["jobs"].append(dict(record))
+            self._save_locked()
+
+    def mark_playlist_url_done(self, state_id, url):
+        with self._lock:
+            for existing in self._data["jobs"]:
+                if existing.get("state_id") == state_id:
+                    done = existing.setdefault("completed_urls", [])
+                    if url not in done:
+                        done.append(url)
+                    self._save_locked()
+                    return
+
+    def remove_job(self, state_id):
+        with self._lock:
+            self._data["jobs"] = [j for j in self._data["jobs"] if j.get("state_id") != state_id]
+            self._save_locked()
+
+    def clear_jobs(self):
+        with self._lock:
+            self._data["jobs"] = []
+            self._save_locked()

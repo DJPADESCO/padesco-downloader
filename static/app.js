@@ -248,7 +248,57 @@ async function follow() {
     }
 
     setBusy(false);
-    if (typeof loadDestinations === "function") loadDestinations();
+    if (typeof loadDestinations === "function") 
+const resumeBox = document.createElement("div");
+resumeBox.className = "dest-box";
+resumeBox.hidden = true;
+statusText.before(resumeBox);
+
+function renderPending(state) {
+    const pending = Array.isArray(state && state.pending) ? state.pending : [];
+    if (!pending.length) {
+        resumeBox.hidden = true;
+        resumeBox.replaceChildren();
+        return;
+    }
+    resumeBox.hidden = false;
+    resumeBox.replaceChildren();
+    const row = make(resumeBox, "div", "", "dest-row");
+    const info = make(row, "span", `${pending.length} téléchargement(s) interrompu(s) détecté(s).`, "dest-info");
+    const actions = make(row, "div", "", "dest-actions");
+    const btnResume = make(actions, "button", "Reprendre", "dest-btn");
+    const btnIgnore = make(actions, "button", "Ignorer", "dest-btn");
+
+    btnResume.addEventListener("click", async () => {
+        btnResume.disabled = true;
+        btnIgnore.disabled = true;
+        try {
+            const response = await fetch("/resume", { method: "POST" });
+            const data = await response.json();
+            if (!response.ok) {
+                setStatus(data.error || "Impossible de reprendre.", true);
+                return;
+            }
+            resumeBox.hidden = true;
+            setBusy(true);
+            follow();
+        } catch {
+            setStatus("Impossible de joindre le serveur.", true);
+        } finally {
+            btnResume.disabled = false;
+            btnIgnore.disabled = false;
+        }
+    });
+
+    btnIgnore.addEventListener("click", async () => {
+        try {
+            await fetch("/resume/clear", { method: "POST" });
+            resumeBox.hidden = true;
+        } catch {}
+    });
+}
+
+loadDestinations();
 }
 
 async function download(confirmed) {
@@ -405,6 +455,8 @@ fetch("/progress").then((response) => response.json()).then((state) => {
     if (["downloading", "processing"].includes(state.status)) {
         setBusy(true);
         follow();
+    } else {
+        renderPending(state);
     }
 }).catch(() => {});
 

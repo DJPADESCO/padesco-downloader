@@ -3,3 +3,5 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+padesco_state.json
+padesco_state.json.tmp

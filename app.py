@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import threading
+import uuid
 from pathlib import Path
 
 from urllib.parse import unquote, urlparse
@@ -146,8 +147,15 @@ def analyze():
         return jsonify(error="L'analyse a échoué."), 500
 
 
+STATE_FILE = Path(__file__).resolve().parent / "padesco_state.json"
+state_store = download_engine.PersistentStateStore(STATE_FILE)
+
 DEFAULT_DOSSIER = platform_support.get_download_dir()
-DOSSIER = DEFAULT_DOSSIER
+_saved_dest = state_store.get_last_destination()
+if _saved_dest and platform_support.validate_destination(_saved_dest)["ok"]:
+    DOSSIER = Path(_saved_dest)
+else:
+    DOSSIER = DEFAULT_DOSSIER
 dest_lock = threading.Lock()
 VIDEO_FORMATS = ("original", "mp4", "mkv", "avi")
 AUDIO_FORMATS = ("original", "mp3", "m4a", "aac", "opus", "vorbis", "flac", "wav")
@@ -172,6 +180,7 @@ def set_active_destination(new_path):
     global DOSSIER
     with dest_lock:
         DOSSIER = Path(new_path)
+        state_store.set_last_destination(DOSSIER)
         return DOSSIER
 
 
@@ -260,6 +269,7 @@ def build_options(kind, quality, fmt, bitrate, base_dir=None):
         "noprogress": True,
         "noplaylist": True,
         "windowsfilenames": True,
+        "continuedl": True,
         "socket_timeout": 20,
         "paths": {"home": str(folder)},
         "postprocessors": [],
@@ -292,7 +302,7 @@ def build_options(kind, quality, fmt, bitrate, base_dir=None):
     return options
 
 
-def run_download(url, options, base_dir=None, job_id=None):
+def run_download(url, options, base_dir=None, job_id=None, state_id=None):
     active_dir = Path(base_dir) if base_dir is not None else get_active_destination()
 
     def _update(**fields):
@@ -330,6 +340,8 @@ def run_download(url, options, base_dir=None, job_id=None):
         if not path or not Path(path).is_file() or Path(path).stat().st_size == 0:
             raise RuntimeError("fichier final introuvable")
         platform_support.scan_media(path, app.logger)
+        if state_id:
+            state_store.remove_job(state_id)
         _update(status="done", percent=100, message=platform_support.format_saved_path(path, active_dir))
     except Exception as error:
         app.logger.exception("download")
@@ -364,7 +376,7 @@ def video_details(formats, heights):
     return {"video": rows, "audio": {"codec": audio.get("acodec"), "bitrate": audio.get("abr")}}
 
 
-def run_direct(source, folder, stem, extension, fmt, base_dir=None, job_id=None):
+def run_direct(source, folder, stem, extension, fmt, base_dir=None, job_id=None, state_id=None):
     active_dir = Path(base_dir) if base_dir is not None else get_active_destination()
     final_extension = extension if fmt == "original" else "." + fmt
     final = folder / (stem + final_extension)
@@ -387,6 +399,8 @@ def run_direct(source, folder, stem, extension, fmt, base_dir=None, job_id=None)
             raise download_engine.DestinationDisconnectedError(dest_status["error"])
         folder.mkdir(parents=True, exist_ok=True)
         if final.exists():
+            if state_id:
+                state_store.remove_job(state_id)
             _update(status="done", percent=100, message=f"Déjà présent : {platform_support.format_saved_path(final, active_dir)}")
             return
 
@@ -408,6 +422,8 @@ def run_direct(source, folder, stem, extension, fmt, base_dir=None, job_id=None)
         if not final.is_file() or final.stat().st_size == 0:
             raise RuntimeError("fichier final introuvable")
         platform_support.scan_media(final, app.logger)
+        if state_id:
+            state_store.remove_job(state_id)
         _update(status="done", percent=100, message=platform_support.format_saved_path(final, active_dir))
     except Exception as error:
         app.logger.exception("direct")
@@ -475,9 +491,21 @@ def start_direct(data):
             return jsonify(error="Espace de stockage insuffisant."), 507
         if size > 500 * 1024 * 1024 and data.get("confirmed") is not True:
             return jsonify(confirm=[f"Fichier volumineux : environ {round(size / 1048576)} Mo."])
+        state_id = uuid.uuid4().hex
+        state_store.upsert_job({
+            "state_id": state_id,
+            "job_type": "direct",
+            "title": f"{stem}{extension}",
+            "source": source,
+            "folder": str(folder),
+            "stem": stem,
+            "extension": extension,
+            "format": fmt,
+            "base_dir": str(active_dir),
+        })
         job_id, position = download_queue.enqueue(
             f"{stem}{extension}",
-            lambda jid: run_direct(source, folder, stem, extension, fmt, active_dir, job_id=jid),
+            lambda jid, sid=state_id: run_direct(source, folder, stem, extension, fmt, active_dir, job_id=jid, state_id=sid),
         )
         return jsonify(started=True, queued=position > 0, job_id=job_id, position=position), 202
     except Exception:
@@ -498,7 +526,7 @@ def _estimate_media_size(info, fmt):
     return size
 
 
-def run_playlist(urls, kind, quality, fmt, bitrate, base_dir=None, job_id=None):
+def run_playlist(urls, kind, quality, fmt, bitrate, base_dir=None, job_id=None, state_id=None):
     active_dir = Path(base_dir) if base_dir is not None else get_active_destination()
 
     def _update(**fields):
@@ -552,6 +580,8 @@ def run_playlist(urls, kind, quality, fmt, bitrate, base_dir=None, job_id=None):
                 if not path or not Path(path).is_file() or Path(path).stat().st_size == 0:
                     raise RuntimeError("fichier final introuvable")
                 platform_support.scan_media(path, app.logger)
+                if state_id:
+                    state_store.mark_playlist_url_done(state_id, url)
                 finished += 1
             except Exception as error:
                 app.logger.exception("playlist")
@@ -563,6 +593,8 @@ def run_playlist(urls, kind, quality, fmt, bitrate, base_dir=None, job_id=None):
         elif stopped_low_space:
             _update(status="error", message=f"Arrêt par sécurité (marge de 1 Go atteinte) : {finished} sur {len(urls)} élément(s) enregistré(s) sans corruption.")
         elif finished:
+            if state_id and finished == len(urls):
+                state_store.remove_job(state_id)
             _update(status="done", percent=100, message=f"{finished} sur {len(urls)} élément(s)")
         else:
             _update(status="error", message="Aucun élément n'a pu être téléchargé.")
@@ -604,9 +636,22 @@ def start_playlist(data):
     if warnings and data.get("confirmed") is not True:
         return jsonify(confirm=warnings)
     try:
+        state_id = uuid.uuid4().hex
+        state_store.upsert_job({
+            "state_id": state_id,
+            "job_type": "playlist",
+            "title": f"Playlist ({len(urls)} éléments)",
+            "urls": urls,
+            "completed_urls": [],
+            "kind": kind,
+            "quality": quality,
+            "format": fmt,
+            "bitrate": bitrate,
+            "base_dir": str(active_dir),
+        })
         job_id, position = download_queue.enqueue(
             f"Playlist ({len(urls)} éléments)",
-            lambda jid: run_playlist(urls, kind, quality, fmt, bitrate, active_dir, job_id=jid),
+            lambda jid, sid=state_id: run_playlist(urls, kind, quality, fmt, bitrate, active_dir, job_id=jid, state_id=sid),
         )
     except Exception:
         app.logger.exception("playlist")
@@ -662,9 +707,21 @@ def download():
         if warnings and data.get("confirmed") is not True:
             return jsonify(confirm=warnings)
         title = info.get("title") or ("Vidéo" if kind == "video" else "Audio")
+        state_id = uuid.uuid4().hex
+        state_store.upsert_job({
+            "state_id": state_id,
+            "job_type": "media",
+            "title": title,
+            "url": url,
+            "kind": kind,
+            "quality": quality,
+            "format": fmt,
+            "bitrate": bitrate,
+            "base_dir": str(active_dir),
+        })
         job_id, position = download_queue.enqueue(
             title,
-            lambda jid: run_download(url, options, active_dir, job_id=jid),
+            lambda jid, sid=state_id: run_download(url, options, active_dir, job_id=jid, state_id=sid),
         )
         return jsonify(started=True, queued=position > 0, job_id=job_id, position=position), 202
     except Exception:
@@ -672,17 +729,101 @@ def download():
         return jsonify(error="Impossible de préparer le téléchargement."), 500
 
 
+def _pending_jobs_for_ui():
+    if download_queue.is_busy():
+        return []
+    return state_store.list_jobs()
+
+
 @app.route("/progress")
 def progress():
-    return jsonify(download_queue.snapshot())
+    snap = download_queue.snapshot()
+    pending = _pending_jobs_for_ui()
+    snap["pending_count"] = len(pending)
+    snap["pending"] = [
+        {
+            "state_id": item.get("state_id"),
+            "title": item.get("title") or "Téléchargement",
+            "job_type": item.get("job_type"),
+            "remaining": len([u for u in item.get("urls", []) if u not in item.get("completed_urls", [])]) if item.get("job_type") == "playlist" else 1,
+        }
+        for item in pending
+    ]
+    return jsonify(snap)
+
+
+@app.route("/resume", methods=["POST"])
+def resume_pending():
+    if download_queue.is_busy():
+        return jsonify(error="Des téléchargements sont déjà en cours."), 409
+    pending = state_store.list_jobs()
+    if not pending:
+        return jsonify(resumed=0, message="Aucun téléchargement interrompu à reprendre.")
+    resumed = 0
+    for item in pending:
+        sid = item.get("state_id")
+        jtype = item.get("job_type")
+        base_dir = Path(item.get("base_dir") or get_active_destination())
+        if jtype == "direct":
+            folder = Path(item["folder"])
+            download_queue.enqueue(
+                item.get("title") or "Fichier",
+                lambda jid, it=item, f=folder, bd=base_dir, s=sid: run_direct(
+                    it["source"], f, it["stem"], it["extension"], it.get("format", "original"), bd, job_id=jid, state_id=s
+                ),
+            )
+            resumed += 1
+        elif jtype == "playlist":
+            done_set = set(item.get("completed_urls") or [])
+            remaining = [u for u in item.get("urls", []) if u not in done_set]
+            if not remaining:
+                state_store.remove_job(sid)
+                continue
+            download_queue.enqueue(
+                f"Reprise ({len(remaining)} restants)",
+                lambda jid, it=item, rem=remaining, bd=base_dir, s=sid: run_playlist(
+                    rem, it["kind"], it.get("quality"), it.get("format", "original"), it.get("bitrate", "192"), bd, job_id=jid, state_id=s
+                ),
+            )
+            resumed += 1
+        elif jtype == "media":
+            opts = build_options(item["kind"], item.get("quality"), item.get("format", "original"), item.get("bitrate", "192"), base_dir=base_dir)
+            download_queue.enqueue(
+                item.get("title") or "Média",
+                lambda jid, it=item, o=opts, bd=base_dir, s=sid: run_download(
+                    it["url"], o, bd, job_id=jid, state_id=s
+                ),
+            )
+            resumed += 1
+    return jsonify(started=True, resumed=resumed), 202
+
+
+@app.route("/resume/clear", methods=["POST"])
+def clear_pending():
+    if download_queue.is_busy():
+        return jsonify(error="Des téléchargements sont déjà en cours."), 409
+    state_store.clear_jobs()
+    return jsonify(cleared=True)
 
 
 def open_browser():
     platform_support.open_browser(f"http://{platform_support.DEFAULT_HOST}:{SERVER_PORT}")
 
 
+def is_server_running(host=platform_support.DEFAULT_HOST, port=SERVER_PORT):
+    try:
+        with socket.create_connection((host, port), timeout=0.6):
+            return True
+    except OSError:
+        return False
+
+
 if __name__ == "__main__":
-    timer = threading.Timer(5, open_browser)
-    timer.daemon = True
-    timer.start()
+    if is_server_running():
+        print(f"PADESCO Downloader tourne déjà sur http://{platform_support.DEFAULT_HOST}:{SERVER_PORT} — réutilise l'onglet déjà ouvert.")
+        raise SystemExit(0)
+    if "--no-browser" not in sys.argv:
+        timer = threading.Timer(3, open_browser)
+        timer.daemon = True
+        timer.start()
     app.run(host=platform_support.DEFAULT_HOST, port=SERVER_PORT, debug=False)
