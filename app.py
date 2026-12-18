@@ -464,6 +464,7 @@ def start_direct(data):
     active_dir = get_active_destination()
     dest_status = platform_support.validate_destination(active_dir)
     if not dest_status["ok"]:
+        app.logger.warning("destination refusee (%s): %s", active_dir, dest_status["error"])
         return jsonify(error=dest_status["error"]), 400
     try:
         found = probe_file(url)
@@ -611,10 +612,14 @@ def start_playlist(data):
     bitrate = str(data.get("bitrate", "192"))
     quality = data.get("quality")
     allowed = {"video": VIDEO_FORMATS, "audio": AUDIO_FORMATS}
+    if not urls:
+        return jsonify(error="Aucun élément sélectionné dans la playlist."), 400
+    if len(urls) > 500:
+        return jsonify(error=f"Trop d'éléments ({len(urls)}). Maximum : 500 éléments par lot."), 400
     if (kind not in allowed or fmt not in allowed[kind] or bitrate not in BITRATES
             or not (quality is None or type(quality) is int and 0 < quality <= 8640)
-            or not urls or len(urls) > 200
             or not all(isinstance(u, str) and urlparse(u.strip()).scheme in ("http", "https") for u in urls)):
+        app.logger.warning("start_playlist 400: kind=%r fmt=%r bitrate=%r quality=%r count=%d", kind, fmt, bitrate, quality, len(urls))
         return jsonify(error="Demande invalide."), 400
     if requires_ffmpeg(kind, fmt) and not platform_support.is_ffmpeg_available():
         return jsonify(error=platform_support.ffmpeg_missing_message()), 422
@@ -624,6 +629,7 @@ def start_playlist(data):
     active_dir = get_active_destination()
     dest_status = platform_support.validate_destination(active_dir)
     if not dest_status["ok"]:
+        app.logger.warning("destination refusee (%s): %s", active_dir, dest_status["error"])
         return jsonify(error=dest_status["error"]), 400
     folder = active_dir / ("Videos" if kind == "video" else "Audios")
     folder.mkdir(parents=True, exist_ok=True)
@@ -679,12 +685,14 @@ def download():
     if (urlparse(url).scheme not in ("http", "https") or not is_public(url) or kind not in ("video", "audio")
             or fmt not in allowed[kind] or bitrate not in BITRATES
             or not (quality is None or type(quality) is int and 0 < quality <= 8640)):
+        app.logger.warning("download 400: url=%r kind=%r fmt=%r bitrate=%r quality=%r", url, kind, fmt, bitrate, quality)
         return jsonify(error="Demande invalide."), 400
     if requires_ffmpeg(kind, fmt) and not platform_support.is_ffmpeg_available():
         return jsonify(error=platform_support.ffmpeg_missing_message()), 422
     active_dir = get_active_destination()
     dest_status = platform_support.validate_destination(active_dir)
     if not dest_status["ok"]:
+        app.logger.warning("destination refusee (%s): %s", active_dir, dest_status["error"])
         return jsonify(error=dest_status["error"]), 400
     try:
         options = build_options(kind, quality, fmt, bitrate, base_dir=active_dir)
